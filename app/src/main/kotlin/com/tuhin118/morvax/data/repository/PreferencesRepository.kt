@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 class PreferencesRepository(context: Context) {
 
@@ -45,7 +46,10 @@ class PreferencesRepository(context: Context) {
             writeMutex.withLock {
                 val editor = prefs.edit()
                 editor.editBlock()
-                editor.commit()
+                val committed = editor.commit()
+                if (!committed) {
+                    throw IOException("Failed to write preferences to SharedPreferences.")
+                }
                 _preferences.value = readFromDisk()
             }
         }
