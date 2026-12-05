@@ -66,6 +66,7 @@ fun MorvaxSettingsSheet(
 ) {
     val colors = LocalMorvaxColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val canMutate = !uiState.isOperationActive
 
     var showMemoryEditor by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
@@ -109,7 +110,6 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 1. Performance Profile Section
             SectionLabel("PERFORMANCE PROFILE")
             Spacer(modifier = Modifier.height(6.dp))
             PerformanceProfile.entries.forEach { profile ->
@@ -125,7 +125,6 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 2. Reduced Motion Section
             SectionLabel("REDUCED MOTION & ACCESSIBILITY")
             Spacer(modifier = Modifier.height(6.dp))
             Row(
@@ -159,7 +158,6 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 3. Memory Control Center (Explicit Consent CRUD)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -170,9 +168,13 @@ fun MorvaxSettingsSheet(
                     modifier = Modifier
                         .height(40.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(colors.dimGreen)
-                        .border(1.dp, colors.neonGreen, RoundedCornerShape(10.dp))
-                        .clickable {
+                        .background(if (canMutate) colors.dimGreen else colors.glassSurface)
+                        .border(
+                            1.dp,
+                            if (canMutate) colors.neonGreen else colors.borderDim,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable(enabled = canMutate) {
                             editingEntry = null
                             showMemoryEditor = true
                         }
@@ -180,12 +182,15 @@ fun MorvaxSettingsSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        MorvaxAddIcon(tint = colors.neonGreen, size = 16.dp)
+                        MorvaxAddIcon(
+                            tint = if (canMutate) colors.neonGreen else colors.textSecondary,
+                            size = 16.dp
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Add Memory",
                             style = MaterialTheme.typography.labelMedium,
-                            color = colors.neonGreen
+                            color = if (canMutate) colors.neonGreen else colors.textSecondary
                         )
                     }
                 }
@@ -212,6 +217,7 @@ fun MorvaxSettingsSheet(
                 uiState.memoryItems.forEach { entry ->
                     MemoryEntryCard(
                         entry = entry,
+                        enabled = canMutate,
                         onEdit = {
                             editingEntry = entry
                             showMemoryEditor = true
@@ -226,7 +232,6 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 4. Data Controls
             SectionLabel("LOCAL DATA CONTROLS")
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -235,30 +240,37 @@ fun MorvaxSettingsSheet(
             ) {
                 OutlinedButton(
                     onClick = { confirmClearHistory = true },
-                    modifier = Modifier.weight(1f),
-                    border = BorderStroke(1.dp, colors.warningAmber)
-                ) {
-                    Text("Clear Chat", color = colors.warningAmber)
-                }
-                OutlinedButton(
-                    onClick = { confirmClearMemory = true },
-                    enabled = uiState.memoryItems.isNotEmpty(),
+                    enabled = canMutate,
                     modifier = Modifier.weight(1f),
                     border = BorderStroke(
                         1.dp,
-                        if (uiState.memoryItems.isNotEmpty()) colors.errorRed else colors.borderDim
+                        if (canMutate) colors.warningAmber else colors.borderDim
+                    )
+                ) {
+                    Text(
+                        "Clear Chat",
+                        color = if (canMutate) colors.warningAmber else colors.textSecondary
+                    )
+                }
+                val canClearMemory = uiState.memoryItems.isNotEmpty() && canMutate
+                OutlinedButton(
+                    onClick = { confirmClearMemory = true },
+                    enabled = canClearMemory,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (canClearMemory) colors.errorRed else colors.borderDim
                     )
                 ) {
                     Text(
                         "Clear Memory",
-                        color = if (uiState.memoryItems.isNotEmpty()) colors.errorRed else colors.textSecondary
+                        color = if (canClearMemory) colors.errorRed else colors.textSecondary
                     )
                 }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 5. Device Diagnostics & Phase 1 Capability Status
             SectionLabel("DEVICE DIAGNOSTICS & CAPABILITY STATUS")
             Spacer(modifier = Modifier.height(6.dp))
             DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -285,7 +297,8 @@ fun MorvaxSettingsSheet(
             existing = editingEntry,
             onDismiss = { showMemoryEditor = false },
             onSave = { category, title, content, consented ->
-                if (editingEntry == null) {
+                val target = editingEntry
+                if (target == null) {
                     onEvent(
                         MorvaxControlEvent.CreateMemoryWithConsent(
                             category = category.storageKey,
@@ -297,7 +310,7 @@ fun MorvaxSettingsSheet(
                 } else {
                     onEvent(
                         MorvaxControlEvent.UpdateMemoryWithConsent(
-                            id = editingEntry!!.id,
+                            id = target.id,
                             category = category.storageKey,
                             title = title,
                             content = content,
@@ -327,6 +340,7 @@ fun MorvaxSettingsSheet(
                         onEvent(MorvaxControlEvent.ClearActiveThread)
                         confirmClearHistory = false
                     },
+                    enabled = canMutate,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.errorRed)
                 ) { Text("Delete", color = colors.textPrimary) }
             },
@@ -355,6 +369,7 @@ fun MorvaxSettingsSheet(
                         onEvent(MorvaxControlEvent.ClearAllMemory)
                         confirmClearMemory = false
                     },
+                    enabled = canMutate,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.errorRed)
                 ) { Text("Clear All", color = colors.textPrimary) }
             },
@@ -411,6 +426,7 @@ private fun SelectableOptionCard(
 @Composable
 private fun MemoryEntryCard(
     entry: MemoryEntry,
+    enabled: Boolean,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -439,21 +455,25 @@ private fun MemoryEntryCard(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onEdit)
+                            .clickable(enabled = enabled, onClick = onEdit)
                             .semantics { contentDescription = "Edit memory ${entry.title}" },
                         contentAlignment = Alignment.Center
                     ) {
-                        MorvaxEditIcon(tint = colors.secondaryGreen)
+                        MorvaxEditIcon(
+                            tint = if (enabled) colors.secondaryGreen else colors.textSecondary
+                        )
                     }
                     Box(
                         modifier = Modifier
                             .size(40.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onDelete)
+                            .clickable(enabled = enabled, onClick = onDelete)
                             .semantics { contentDescription = "Delete memory ${entry.title}" },
                         contentAlignment = Alignment.Center
                     ) {
-                        MorvaxDeleteIcon(tint = colors.errorRed)
+                        MorvaxDeleteIcon(
+                            tint = if (enabled) colors.errorRed else colors.textSecondary
+                        )
                     }
                 }
             }
@@ -477,7 +497,6 @@ private fun MemoryConsentEditorDialog(
     var category by remember { mutableStateOf(existing?.category ?: MemoryCategory.USER_NOTE) }
     var title by remember { mutableStateOf(existing?.title ?: "") }
     var content by remember { mutableStateOf(existing?.content ?: "") }
-    // Explicit consent is NEVER pre-checked (user_consented DEFAULT 0 rule).
     var explicitConsent by remember { mutableStateOf(false) }
 
     val canSave = title.isNotBlank() && content.isNotBlank() && explicitConsent
