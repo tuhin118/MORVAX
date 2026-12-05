@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -222,7 +223,7 @@ private fun UnifiedInputDock(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         color = colors.glassSurface,
         shape = RoundedCornerShape(18.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.borderSubtle)
+        border = BorderStroke(1.dp, colors.borderSubtle)
     ) {
         Row(
             modifier = Modifier
@@ -298,7 +299,7 @@ private fun UnifiedInputDock(
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     if (clipboard != null) {
-        clipboard.primaryClip = ClipData.newPlainText("MORVAX Message", text)
+        clipboard.setPrimaryClip(ClipData.newPlainText("MORVAX Message", text))
         Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
     }
 }
