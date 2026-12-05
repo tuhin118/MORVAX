@@ -207,7 +207,7 @@ class MorvaxWorkspaceViewModel(
                             activityState = MorvaxActivityState.ERROR,
                             isOperationActive = false,
                             statusDetail = "Save failed: ${t.message ?: "Error"}",
-                            transientNotice = "Could not persist message."
+                            transientNotice = "Could not persist message: ${t.message ?: "Database error"}"
                         )
                     }
                 }
@@ -265,21 +265,57 @@ class MorvaxWorkspaceViewModel(
     }
 
     private fun handleDeleteMessage(messageId: Long) {
+        if (_uiState.value.isOperationActive) {
+            _uiState.update {
+                it.copy(transientNotice = "Please wait for the active operation to finish.")
+            }
+            return
+        }
         viewModelScope.launch {
-            val threadId = _uiState.value.preferences.activeThreadId
-            conversationRepository.deleteMessage(threadId, messageId)
+            try {
+                val threadId = _uiState.value.preferences.activeThreadId
+                conversationRepository.deleteMessage(threadId, messageId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Delete message failed",
+                        transientNotice = "Failed to delete message: ${t.message ?: "Database error"}"
+                    )
+                }
+            }
         }
     }
 
     private fun handleClearActiveThread() {
+        if (_uiState.value.isOperationActive) {
+            _uiState.update {
+                it.copy(transientNotice = "Another operation is currently in progress.")
+            }
+            return
+        }
+
         val token = nextOperationToken()
         activeOperationJob?.cancel()
+
         activeOperationJob = viewModelScope.launch {
             try {
+                if (!isCurrentToken(token)) return@launch
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.EXECUTING,
+                        isOperationActive = true,
+                        statusDetail = "Clearing conversation..."
+                    )
+                }
+
                 val currentThread = _uiState.value.preferences.activeThreadId
                 val newThreadId = conversationRepository.clearThread(currentThread)
                 preferencesRepository.setActiveThreadId(newThreadId)
-                if (isCurrentToken(token)) {
+
+                if (isCurrentToken(token) && isActive) {
                     _uiState.update {
                         it.copy(
                             activityState = MorvaxActivityState.IDLE,
@@ -297,10 +333,14 @@ class MorvaxWorkspaceViewModel(
                         it.copy(
                             activityState = MorvaxActivityState.ERROR,
                             isOperationActive = false,
-                            statusDetail = "Clear failed",
-                            transientNotice = t.message
+                            statusDetail = "Clear failed: ${t.message ?: "Database error"}",
+                            transientNotice = "Failed to clear conversation: ${t.message ?: "Database error"}"
                         )
                     }
+                }
+            } finally {
+                if (isCurrentToken(token) && _uiState.value.isOperationActive) {
+                    _uiState.update { it.copy(isOperationActive = false) }
                 }
             }
         }
@@ -308,13 +348,37 @@ class MorvaxWorkspaceViewModel(
 
     private fun updatePerformanceProfile(profile: PerformanceProfile) {
         viewModelScope.launch {
-            preferencesRepository.setPerformanceProfile(profile)
+            try {
+                preferencesRepository.setPerformanceProfile(profile)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Preferences save failed",
+                        transientNotice = "Failed to update performance profile: ${t.message ?: "Storage error"}"
+                    )
+                }
+            }
         }
     }
 
     private fun updateReducedMotion(setting: ReducedMotionSetting) {
         viewModelScope.launch {
-            preferencesRepository.setReducedMotion(setting)
+            try {
+                preferencesRepository.setReducedMotion(setting)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Preferences save failed",
+                        transientNotice = "Failed to update reduced motion: ${t.message ?: "Storage error"}"
+                    )
+                }
+            }
         }
     }
 
@@ -326,17 +390,24 @@ class MorvaxWorkspaceViewModel(
             return
         }
         viewModelScope.launch {
-            runCatching {
+            try {
                 memoryRepository.createMemory(
                     category = MemoryCategory.fromKey(event.category),
                     title = event.title,
                     content = event.content,
                     userConsented = true
                 )
-            }.onSuccess {
                 _uiState.update { it.copy(transientNotice = "Memory saved with user consent.") }
-            }.onFailure { err ->
-                _uiState.update { it.copy(transientNotice = err.message ?: "Failed to save memory.") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Memory save failed",
+                        transientNotice = "Failed to save memory: ${t.message ?: "Database error"}"
+                    )
+                }
             }
         }
     }
@@ -349,7 +420,7 @@ class MorvaxWorkspaceViewModel(
             return
         }
         viewModelScope.launch {
-            runCatching {
+            try {
                 memoryRepository.updateMemory(
                     id = event.id,
                     category = MemoryCategory.fromKey(event.category),
@@ -357,25 +428,68 @@ class MorvaxWorkspaceViewModel(
                     content = event.content,
                     userConsented = true
                 )
-            }.onSuccess {
                 _uiState.update { it.copy(transientNotice = "Memory updated.") }
-            }.onFailure { err ->
-                _uiState.update { it.copy(transientNotice = err.message ?: "Failed to update memory.") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Memory update failed",
+                        transientNotice = "Failed to update memory: ${t.message ?: "Database error"}"
+                    )
+                }
             }
         }
     }
 
     private fun handleDeleteMemory(memoryId: Long) {
+        if (_uiState.value.isOperationActive) {
+            _uiState.update {
+                it.copy(transientNotice = "Please wait for the active operation to finish.")
+            }
+            return
+        }
         viewModelScope.launch {
-            memoryRepository.deleteMemory(memoryId)
-            _uiState.update { it.copy(transientNotice = "Memory deleted.") }
+            try {
+                memoryRepository.deleteMemory(memoryId)
+                _uiState.update { it.copy(transientNotice = "Memory deleted.") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Delete memory failed",
+                        transientNotice = "Failed to delete memory: ${t.message ?: "Database error"}"
+                    )
+                }
+            }
         }
     }
 
     private fun handleClearAllMemory() {
+        if (_uiState.value.isOperationActive) {
+            _uiState.update {
+                it.copy(transientNotice = "Please wait for the active operation to finish.")
+            }
+            return
+        }
         viewModelScope.launch {
-            memoryRepository.clearAllMemory()
-            _uiState.update { it.copy(transientNotice = "All consented memory cleared.") }
+            try {
+                memoryRepository.clearAllMemory()
+                _uiState.update { it.copy(transientNotice = "All consented memory cleared.") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        activityState = MorvaxActivityState.ERROR,
+                        statusDetail = "Clear memory failed",
+                        transientNotice = "Failed to clear all memory: ${t.message ?: "Database error"}"
+                    )
+                }
+            }
         }
     }
 
