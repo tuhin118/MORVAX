@@ -30,6 +30,7 @@ enum class VaultKeyStatus {
     PRESENT,
     MISSING,
     CORRUPTED,
+    UNRECOVERABLE,
     TEMPORARY_UNAVAILABLE,
     STORAGE_UNCERTAIN
 }
@@ -215,11 +216,13 @@ class ApiKeyVault(context: Context) {
     suspend fun getKeyStatus(slotKey: String): VaultKeyStatus =
         withContext(Dispatchers.IO) {
             vaultMutex.withLock {
+                // Status check must NEVER delete or modify any stored credential.
                 val stored = when (val read = readEntrySafely(slotKey)) {
                     is ReadEntryResult.Success -> read.value
                     is ReadEntryResult.Failure -> {
                         return@withLock when (read.error) {
                             VaultError.VAULT_KEY_CORRUPTED -> VaultKeyStatus.CORRUPTED
+                            VaultError.VAULT_KEY_UNRECOVERABLE -> VaultKeyStatus.UNRECOVERABLE
                             VaultError.STORAGE_STATE_UNCERTAIN -> VaultKeyStatus.STORAGE_UNCERTAIN
                             else -> VaultKeyStatus.TEMPORARY_UNAVAILABLE
                         }
@@ -230,27 +233,13 @@ class ApiKeyVault(context: Context) {
                     return@withLock VaultKeyStatus.MISSING
                 }
 
-                if (decodeSerializedPayload(stored) == null) {
-                    return@withLock VaultKeyStatus.CORRUPTED
-                }
+                val decoded = decodeSerializedPayload(stored) ?: return@withLock VaultKeyStatus.CORRUPTED
 
-                try {
-                    val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                    if (!keyStore.containsAlias(MASTER_KEY_ALIAS)) {
-                        return@withLock VaultKeyStatus.CORRUPTED
-                    }
-                    VaultKeyStatus.PRESENT
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: KeyStoreException) {
-                    VaultKeyStatus.TEMPORARY_UNAVAILABLE
-                } catch (_: ProviderException) {
-                    VaultKeyStatus.TEMPORARY_UNAVAILABLE
-                } catch (_: GeneralSecurityException) {
-                    VaultKeyStatus.TEMPORARY_UNAVAILABLE
-                } catch (_: RuntimeException) {
-                    VaultKeyStatus.TEMPORARY_UNAVAILABLE
-                }
+                verifyMasterKeyAndPayloadUsability(
+                    slotKey = slotKey,
+                    iv = decoded.iv,
+                    cipherText = decoded.cipherText
+                )
             }
         }
 
@@ -291,12 +280,79 @@ class ApiKeyVault(context: Context) {
             }
         }
 
+    private fun verifyMasterKeyAndPayloadUsability(
+        slotKey: String,
+        iv: ByteArray,
+        cipherText: ByteArray
+    ): VaultKeyStatus {
+        val aadBytes = slotKey.toByteArray(Charsets.UTF_8)
+        var plainBytes: ByteArray? = null
+        return try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                return VaultKeyStatus.UNRECOVERABLE
+            }
+            val key = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
+                ?: return VaultKeyStatus.UNRECOVERABLE
+
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
+            cipher.init(Cipher.DECRYPT_MODE, key, spec)
+            cipher.updateAAD(aadBytes)
+
+            val decryptedBytes = cipher.doFinal(cipherText)
+            plainBytes = decryptedBytes
+            if (isValidCredentialBytes(decryptedBytes)) {
+                VaultKeyStatus.PRESENT
+            } else {
+                VaultKeyStatus.CORRUPTED
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            VaultKeyStatus.UNRECOVERABLE
+        } catch (_: UnrecoverableKeyException) {
+            VaultKeyStatus.UNRECOVERABLE
+        } catch (_: UnrecoverableEntryException) {
+            VaultKeyStatus.UNRECOVERABLE
+        } catch (_: AEADBadTagException) {
+            VaultKeyStatus.CORRUPTED
+        } catch (_: BadPaddingException) {
+            VaultKeyStatus.CORRUPTED
+        } catch (_: IllegalBlockSizeException) {
+            VaultKeyStatus.CORRUPTED
+        } catch (_: InvalidKeyException) {
+            // Generic InvalidKeyException without KeyPermanentlyInvalidatedException:
+            // Do not mark permanently unrecoverable or alter stored entry.
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: KeyStoreException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: ProviderException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: GeneralSecurityException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: IllegalStateException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } finally {
+            plainBytes?.fill(0)
+            aadBytes.fill(0)
+        }
+    }
+
     private fun encryptPayload(
         slotKey: String,
         plaintextKey: String,
         allowMasterKeyReplacement: Boolean
     ): EncryptOutcome {
         val plaintextBytes = plaintextKey.toByteArray(Charsets.UTF_8)
+        if (plaintextBytes.isEmpty() || plaintextBytes.size > MAX_PLAINTEXT_BYTES) {
+            plaintextBytes.fill(0)
+            return EncryptOutcome.Failure(
+                error = VaultError.INVALID_INPUT,
+                userMessage = "API key byte length exceeds supported vault limit."
+            )
+        }
+
         val aadBytes = slotKey.toByteArray(Charsets.UTF_8)
         return try {
             val secretKey = getOrCreateMasterKey(allowMasterKeyReplacement)
@@ -345,7 +401,7 @@ class ApiKeyVault(context: Context) {
                 userMessage = "Keystore entry is unrecoverable; clear the stored entry and try again."
             )
         } catch (_: InvalidKeyException) {
-            // Generic InvalidKeyException is not assumed permanent; preserve existing credentials.
+            // Generic InvalidKeyException is not treated as permanent invalidation.
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 userMessage = "Encryption key is temporarily unavailable; existing data is intact, please try again later."
@@ -385,13 +441,24 @@ class ApiKeyVault(context: Context) {
         var plainBytes: ByteArray? = null
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                // Missing master key alias is UNRECOVERABLE (not generic CORRUPTED).
+                // Only clear the requested slot; other slots remain untouched.
+                val cleared = safeRemoveCorruptedEntry(slotKey)
+                return VaultRetrieveResult.Failure(
+                    error = VaultError.VAULT_KEY_UNRECOVERABLE,
+                    entryCleared = cleared,
+                    userMessage = "Vault master key is missing; stored entry for this provider is unrecoverable, please save your API key again."
+                )
+            }
+
             val key = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
             if (key == null) {
                 val cleared = safeRemoveCorruptedEntry(slotKey)
                 return VaultRetrieveResult.Failure(
                     error = VaultError.VAULT_KEY_UNRECOVERABLE,
                     entryCleared = cleared,
-                    userMessage = "Vault master key was not found; please save your API key again."
+                    userMessage = "Vault master key reference could not be obtained; please save your API key again."
                 )
             }
 
@@ -422,7 +489,7 @@ class ApiKeyVault(context: Context) {
                 userMessage = "Stored API key data is corrupted (AEAD mismatch); please save your key again."
             )
         } catch (_: KeyPermanentlyInvalidatedException) {
-            // Confirmed permanent key invalidation: safe to clear only the affected slot entry.
+            // Confirmed permanent key invalidation: clear only the requested slot entry.
             val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
@@ -445,7 +512,7 @@ class ApiKeyVault(context: Context) {
             )
         } catch (_: InvalidKeyException) {
             // Generic InvalidKeyException (not KeyPermanentlyInvalidatedException):
-            // Could be temporary or uncertain; do NOT delete stored encrypted credential.
+            // Treated as temporary/uncertain; do NOT delete stored encrypted credential.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
@@ -663,7 +730,9 @@ class ApiKeyVault(context: Context) {
     private fun decodeSerializedPayload(serialized: String): DecodedPayload? {
         if (!serialized.startsWith(SERIALIZED_PREFIX)) return null
         val base64Part = serialized.removePrefix(SERIALIZED_PREFIX)
-        if (base64Part.isEmpty()) return null
+        if (base64Part.isEmpty() || base64Part.length > MAX_BASE64_PAYLOAD_LENGTH) {
+            return null
+        }
 
         val rawBytes = try {
             Base64.decode(base64Part, Base64.NO_WRAP)
@@ -671,7 +740,7 @@ class ApiKeyVault(context: Context) {
             return null
         }
 
-        if (rawBytes.size <= GCM_IV_LENGTH_BYTES + MIN_GCM_TAG_BYTES) {
+        if (rawBytes.size < MIN_RAW_PAYLOAD_BYTES || rawBytes.size > MAX_RAW_PAYLOAD_BYTES) {
             return null
         }
 
@@ -684,6 +753,17 @@ class ApiKeyVault(context: Context) {
         if (key.isEmpty() || key.length > MAX_KEY_LENGTH) return false
         for (ch in key) {
             if (ch <= '\u0020' || ch == '\u007F') {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isValidCredentialBytes(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty() || bytes.size > MAX_PLAINTEXT_BYTES) return false
+        for (b in bytes) {
+            val unsigned = b.toInt() and 0xFF
+            if (unsigned <= 0x20 || unsigned == 0x7F) {
                 return false
             }
         }
@@ -717,11 +797,17 @@ class ApiKeyVault(context: Context) {
         private const val AES_KEY_SIZE_BITS = 256
         private const val GCM_IV_LENGTH_BYTES = 12
         private const val GCM_TAG_LENGTH_BITS = 128
-        private const val MIN_GCM_TAG_BYTES = 16
+        private const val GCM_TAG_LENGTH_BYTES = 16
 
         private const val VAULT_PREFS_NAME = "morvax_secure_vault"
         private const val SERIALIZED_PREFIX = "v1:"
         private const val MAX_KEY_LENGTH = 512
+        private const val MAX_PLAINTEXT_BYTES = 2048
+        private const val MIN_RAW_PAYLOAD_BYTES = GCM_IV_LENGTH_BYTES + 1 + GCM_TAG_LENGTH_BYTES
+        private const val MAX_RAW_PAYLOAD_BYTES =
+            GCM_IV_LENGTH_BYTES + MAX_PLAINTEXT_BYTES + GCM_TAG_LENGTH_BYTES
+        private const val MAX_BASE64_PAYLOAD_LENGTH =
+            ((MAX_RAW_PAYLOAD_BYTES + 2) / 3) * 4
 
         const val SLOT_GEMINI = "provider_key_gemini"
     }
