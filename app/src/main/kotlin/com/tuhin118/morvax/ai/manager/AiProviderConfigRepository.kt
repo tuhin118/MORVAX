@@ -33,6 +33,10 @@ class AiProviderConfigRepository(context: Context) {
         return AiBounds.MODEL_ID_REGEX.matches(rawModelId.trim())
     }
 
+    fun getModelIdForProvider(providerId: AiProviderId): String {
+        return readModelIdForProvider(providerId)
+    }
+
     suspend fun setActiveProvider(providerId: AiProviderId): ConfigUpdateResult {
         return updatePrefs {
             putString(KEY_ACTIVE_PROVIDER, providerId.name)
@@ -48,7 +52,24 @@ class AiProviderConfigRepository(context: Context) {
             )
         }
         return updatePrefs {
-            putString(KEY_MODEL_ID, normalized)
+            val activeProvider = readActiveProviderSafely()
+            putString(modelKeyFor(activeProvider), normalized)
+        }
+    }
+
+    suspend fun setModelIdForProvider(
+        providerId: AiProviderId,
+        rawModelId: String
+    ): ConfigUpdateResult {
+        val normalized = rawModelId.trim()
+        if (!isValidModelId(normalized)) {
+            return ConfigUpdateResult.Failure(
+                errorType = AiErrorType.INVALID_MODEL_FORMAT,
+                userMessage = "Invalid model ID format. Use 2-64 alphanumeric, dot, underscore, or hyphen characters."
+            )
+        }
+        return updatePrefs {
+            putString(modelKeyFor(providerId), normalized)
         }
     }
 
@@ -109,15 +130,8 @@ class AiProviderConfigRepository(context: Context) {
 
     private fun readConfigSafely(): AiProviderConfig {
         return try {
-            val providerName = prefs.getString(KEY_ACTIVE_PROVIDER, AiProviderId.GEMINI.name)
-            val provider = runCatching {
-                AiProviderId.valueOf(providerName ?: AiProviderId.GEMINI.name)
-            }.getOrDefault(AiProviderId.GEMINI)
-
-            val savedModel = prefs.getString(KEY_MODEL_ID, provider.defaultModelId)
-                ?.trim()
-                .orEmpty()
-            val modelId = if (isValidModelId(savedModel)) savedModel else provider.defaultModelId
+            val provider = readActiveProviderSafely()
+            val modelId = readModelIdForProvider(provider)
 
             val connectMs = prefs.getInt(KEY_CONNECT_TIMEOUT_MS, AiBounds.DEFAULT_CONNECT_TIMEOUT_MS)
                 .coerceIn(AiBounds.MIN_CONNECT_TIMEOUT_MS, AiBounds.MAX_CONNECT_TIMEOUT_MS)
@@ -144,10 +158,59 @@ class AiProviderConfigRepository(context: Context) {
         }
     }
 
+    private fun readActiveProviderSafely(): AiProviderId {
+        val providerName = try {
+            prefs.getString(KEY_ACTIVE_PROVIDER, AiProviderId.GEMINI.name)
+        } catch (_: ClassCastException) {
+            AiProviderId.GEMINI.name
+        } catch (_: SecurityException) {
+            AiProviderId.GEMINI.name
+        } catch (_: RuntimeException) {
+            AiProviderId.GEMINI.name
+        }
+        return runCatching {
+            AiProviderId.valueOf(providerName ?: AiProviderId.GEMINI.name)
+        }.getOrDefault(AiProviderId.GEMINI)
+    }
+
+    private fun readModelIdForProvider(providerId: AiProviderId): String {
+        return try {
+            val providerSpecific = prefs.getString(modelKeyFor(providerId), null)
+                ?.trim()
+                .orEmpty()
+            if (isValidModelId(providerSpecific)) {
+                return providerSpecific
+            }
+
+            // Backward compatibility: fall back to legacy single `model_id` key ONLY for GEMINI.
+            if (providerId == AiProviderId.GEMINI) {
+                val legacyModel = prefs.getString(LEGACY_KEY_MODEL_ID, null)
+                    ?.trim()
+                    .orEmpty()
+                if (isValidModelId(legacyModel)) {
+                    return legacyModel
+                }
+            }
+
+            providerId.defaultModelId
+        } catch (_: ClassCastException) {
+            providerId.defaultModelId
+        } catch (_: SecurityException) {
+            providerId.defaultModelId
+        } catch (_: RuntimeException) {
+            providerId.defaultModelId
+        }
+    }
+
+    private fun modelKeyFor(providerId: AiProviderId): String {
+        return "$KEY_MODEL_ID_PREFIX${providerId.name}"
+    }
+
     companion object {
         private const val CONFIG_PREFS_NAME = "morvax_ai_config"
         private const val KEY_ACTIVE_PROVIDER = "active_provider_id"
-        private const val KEY_MODEL_ID = "model_id"
+        private const val LEGACY_KEY_MODEL_ID = "model_id"
+        private const val KEY_MODEL_ID_PREFIX = "model_id_"
         private const val KEY_CONNECT_TIMEOUT_MS = "connect_timeout_ms"
         private const val KEY_READ_TIMEOUT_MS = "read_timeout_ms"
         private const val KEY_MAX_OUTPUT_TOKENS = "max_output_tokens"

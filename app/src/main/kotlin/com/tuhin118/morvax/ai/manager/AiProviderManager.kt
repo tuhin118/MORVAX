@@ -1,12 +1,14 @@
 package com.tuhin118.morvax.ai.manager
 
 import com.tuhin118.morvax.ai.contract.AiProvider
+import com.tuhin118.morvax.ai.model.AiBounds
 import com.tuhin118.morvax.ai.model.AiError
 import com.tuhin118.morvax.ai.model.AiErrorType
 import com.tuhin118.morvax.ai.model.AiProviderConfig
 import com.tuhin118.morvax.ai.model.AiProviderId
 import com.tuhin118.morvax.ai.model.AiRequest
 import com.tuhin118.morvax.ai.model.AiResult
+import com.tuhin118.morvax.ai.model.AiRole
 import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.security.VaultError
 import com.tuhin118.morvax.core.security.VaultKeyStatus
@@ -37,6 +39,10 @@ class AiProviderManager(
         return providersById.keys.toList()
     }
 
+    fun getModelIdForProvider(providerId: AiProviderId): String {
+        return configRepository.getModelIdForProvider(providerId)
+    }
+
     suspend fun getActiveKeyStatus(): VaultKeyStatus {
         val providerId = configRepository.config.value.activeProviderId
         return apiKeyVault.getKeyStatus(providerId.vaultSlotKey)
@@ -44,6 +50,34 @@ class AiProviderManager(
 
     suspend fun generate(request: AiRequest): AiResult {
         currentCoroutineContext().ensureActive()
+
+        if (request.messages.isEmpty()) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "Cannot send an empty request."
+                )
+            )
+        }
+
+        val latestUserMessage = request.messages.lastOrNull { it.role == AiRole.USER }
+        if (latestUserMessage == null || latestUserMessage.content.isBlank()) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "A non-empty user message is required."
+                )
+            )
+        }
+
+        if (latestUserMessage.content.length > AiBounds.MAX_USER_INPUT_CHARS) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit."
+                )
+            )
+        }
 
         val activeConfig = configRepository.config.value
         val provider = providersById[activeConfig.activeProviderId]

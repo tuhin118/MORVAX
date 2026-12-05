@@ -67,6 +67,26 @@ class GeminiProviderAdapter(
             )
         }
 
+        val latestUserMessage = request.messages.lastOrNull { it.role == AiRole.USER }
+        if (latestUserMessage == null || latestUserMessage.content.isBlank()) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "A non-empty user message is required."
+                )
+            )
+        }
+
+        // Enforce strict 4,000-character limit on the latest USER message without silent truncation.
+        if (latestUserMessage.content.length > AiBounds.MAX_USER_INPUT_CHARS) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit."
+                )
+            )
+        }
+
         val requestPayloadJson = withContext(Dispatchers.IO) {
             try {
                 buildRequestBody(request)
@@ -168,18 +188,13 @@ class GeminiProviderAdapter(
 
         for (i in recent.indices.reversed()) {
             val msg = recent[i]
-            val trimmed = if (msg.content.length > AiBounds.MAX_USER_INPUT_CHARS) {
-                msg.content.take(AiBounds.MAX_USER_INPUT_CHARS)
-            } else {
-                msg.content
-            }
-            if (trimmed.isEmpty()) continue
-            if (trimmed.length > charBudget && selected.isNotEmpty()) {
+            val content = msg.content
+            if (content.isBlank()) continue
+            if (content.length > charBudget) {
                 break
             }
-            val fitted = if (trimmed.length > charBudget) trimmed.take(charBudget) else trimmed
-            selected.add(msg.copy(content = fitted))
-            charBudget -= fitted.length
+            selected.add(msg)
+            charBudget -= content.length
             if (charBudget <= 0) break
         }
         return selected.reversed()
@@ -231,12 +246,24 @@ class GeminiProviderAdapter(
             )
 
         val finishReason = firstCandidate.optString("finishReason", "").trim().ifEmpty { null }
-        if (finishReason != null && finishReason.uppercase(Locale.US) in BLOCKED_FINISH_REASONS) {
+        val finishUpper = finishReason?.uppercase(Locale.US)
+        if (finishUpper != null && finishUpper in BLOCKED_FINISH_REASONS) {
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.CONTENT_BLOCKED,
                     httpStatusCode = 200,
                     userMessage = "Response was blocked by Gemini safety or content filters."
+                )
+            )
+        }
+
+        // Reject truncated responses at MAX_TOKENS so incomplete/partial JSON is never accepted.
+        if (finishUpper == FINISH_REASON_MAX_TOKENS) {
+            return AiResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_RESPONSE,
+                    httpStatusCode = 200,
+                    userMessage = "Gemini response was truncated by the output token limit before completion."
                 )
             )
         }
@@ -299,7 +326,6 @@ class GeminiProviderAdapter(
         val parsed = extractSafeGoogleErrorInfo(rawErrorBody)
         val reasons = parsed.reasons
         val msgUpper = parsed.messageUpper
-        val statusUpper = parsed.statusUpper
 
         return when (statusCode) {
             400 -> {
@@ -372,7 +398,7 @@ class GeminiProviderAdapter(
                 )
             }
             429 -> {
-                classify429Error(statusCode, statusUpper, reasons, msgUpper)
+                classify429Error(statusCode, reasons, msgUpper)
             }
             500, 502, 503, 504 -> {
                 AiError(
@@ -393,7 +419,6 @@ class GeminiProviderAdapter(
 
     private fun classify429Error(
         statusCode: Int,
-        statusUpper: String,
         reasons: Set<String>,
         msgUpper: String
     ): AiError {
@@ -429,7 +454,7 @@ class GeminiProviderAdapter(
                     userMessage = "Gemini API quota has been exhausted (429). Your message remains saved locally."
                 )
             }
-            statusUpper == "RESOURCE_EXHAUSTED" || true -> {
+            else -> {
                 AiError(
                     type = AiErrorType.RATE_LIMIT_OR_QUOTA,
                     httpStatusCode = statusCode,
@@ -441,12 +466,11 @@ class GeminiProviderAdapter(
 
     private fun extractSafeGoogleErrorInfo(rawBody: String): ParsedGoogleError {
         if (rawBody.isBlank()) {
-            return ParsedGoogleError(statusUpper = "", reasons = emptySet(), messageUpper = "")
+            return ParsedGoogleError(reasons = emptySet(), messageUpper = "")
         }
         return try {
             val root = JSONObject(rawBody)
             val errObj = root.optJSONObject("error") ?: root
-            val statusUpper = errObj.optString("status", "").uppercase(Locale.US)
             val messageUpper = errObj.optString("message", "").uppercase(Locale.US)
             val reasons = mutableSetOf<String>()
 
@@ -461,17 +485,15 @@ class GeminiProviderAdapter(
                 }
             }
             ParsedGoogleError(
-                statusUpper = statusUpper,
                 reasons = reasons,
                 messageUpper = messageUpper
             )
         } catch (_: JSONException) {
-            ParsedGoogleError(statusUpper = "", reasons = emptySet(), messageUpper = "")
+            ParsedGoogleError(reasons = emptySet(), messageUpper = "")
         }
     }
 
     private data class ParsedGoogleError(
-        val statusUpper: String,
         val reasons: Set<String>,
         val messageUpper: String
     )
@@ -479,6 +501,7 @@ class GeminiProviderAdapter(
     companion object {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private const val API_KEY_HEADER = "x-goog-api-key"
+        private const val FINISH_REASON_MAX_TOKENS = "MAX_TOKENS"
 
         private val BLOCKED_FINISH_REASONS = setOf(
             "SAFETY",
