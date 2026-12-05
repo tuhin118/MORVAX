@@ -198,7 +198,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "কেবল আপনার স্পষ্ট অনুমোদন (Explicit Consent) নিয়েই এখানে মেমোরি সংরক্ষিত হয়।",
+                text = "Memories are stored here only with your explicit consent.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary
             )
@@ -583,7 +583,7 @@ private fun MemoryConsentEditorDialog(
                         )
                     )
                     Text(
-                        text = "আমি স্পষ্টভাবে এই তথ্যটি লোকাল মেমোরিতে সংরক্ষণের অনুমতি দিচ্ছি।",
+                        text = "I explicitly consent to saving this information in local memory.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textPrimary
                     )

@@ -7,7 +7,6 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -192,13 +191,13 @@ private fun EmptyWorkspaceWelcomeCard(modifier: Modifier = Modifier) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "স্বাগতম। এটি MORVAX-এর ইউনিফাইড ইন্টারফেস ও লোকাল মেমোরি ভিত্তি।",
+                text = "Welcome. This is MORVAX's unified interface and local memory foundation.",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "নিচের বক্সে যেকোনো বার্তা লিখে লোকাল SQLite স্টোরেজ পরীক্ষা করতে পারেন, অথবা `/status` লিখে ডিভাইস ডায়াগনস্টিকস দেখতে পারেন। উপরের সেটিংস আইকন থেকে Memory Control Center ও Performance Profile পরিচালনা করুন।",
+                text = "Enter any message below to test local SQLite storage, or type /status to inspect device diagnostics. Use the top settings icon to manage the Memory Control Center and Performance Profile.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary
             )
@@ -239,7 +238,7 @@ private fun UnifiedInputDock(
                 maxLines = 4,
                 placeholder = {
                     Text(
-                        text = "বার্তা বা /status লিখুন...",
+                        text = "Enter a message or /status...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textSecondary
                     )
@@ -299,7 +298,7 @@ private fun UnifiedInputDock(
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
     if (clipboard != null) {
-        clipboard.setPrimaryClip(ClipData.newPlainText("MORVAX Message", text))
+        clipboard.primaryClip = ClipData.newPlainText("MORVAX Message", text)
         Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
     }
 }

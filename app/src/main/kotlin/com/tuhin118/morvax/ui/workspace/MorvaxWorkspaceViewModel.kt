@@ -245,7 +245,7 @@ class MorvaxWorkspaceViewModel(
                 append("• Memory Entries (Consented): ${_uiState.value.memoryItems.size}")
             }
         } else {
-            "বার্তাটি লোকাল SQLite স্টোরেজে সংরক্ষিত হয়েছে। বর্তমানে MORVAX Phase 1 (UI ও Local Foundation) মোডে আছে; AI Provider (Phase 2) ও System Tools (Phase 3+) পরবর্তী ধাপে যুক্ত হবে। [Connection: ${mode.name}]"
+            "Message saved to local SQLite storage. MORVAX is currently in Phase 1 (UI & Local Foundation) mode; AI Provider (Phase 2) and System Tools (Phase 3+) will be integrated in upcoming phases. [Connection: ${mode.name}]"
         }
     }
 
