@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.InvalidKeyException
 import java.security.KeyStore
@@ -325,6 +326,10 @@ class ApiKeyVault(context: Context) {
             // Generic InvalidKeyException without KeyPermanentlyInvalidatedException:
             // Do not mark permanently unrecoverable or alter stored entry.
             VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: IOException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
+        } catch (_: SecurityException) {
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE
         } catch (_: KeyStoreException) {
             VaultKeyStatus.TEMPORARY_UNAVAILABLE
         } catch (_: ProviderException) {
@@ -405,6 +410,16 @@ class ApiKeyVault(context: Context) {
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 userMessage = "Encryption key is temporarily unavailable; existing data is intact, please try again later."
+            )
+        } catch (_: IOException) {
+            EncryptOutcome.Failure(
+                error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
+                userMessage = "Android Keystore I/O is temporarily unavailable; existing data is intact, please try again later."
+            )
+        } catch (_: SecurityException) {
+            EncryptOutcome.Failure(
+                error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
+                userMessage = "Android Keystore access was temporarily denied; existing data is intact, please try again later."
             )
         } catch (_: KeyStoreException) {
             EncryptOutcome.Failure(
@@ -517,6 +532,20 @@ class ApiKeyVault(context: Context) {
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
                 userMessage = "Keystore key is temporarily unavailable; stored key remains intact."
+            )
+        } catch (_: IOException) {
+            // Temporary Keystore I/O failure: do NOT delete stored encrypted credential.
+            VaultRetrieveResult.Failure(
+                error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
+                entryCleared = false,
+                userMessage = "Android Keystore I/O is temporarily unavailable; stored key remains intact, please try again later."
+            )
+        } catch (_: SecurityException) {
+            // Temporary Keystore permission/security failure: do NOT delete stored encrypted credential.
+            VaultRetrieveResult.Failure(
+                error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
+                entryCleared = false,
+                userMessage = "Android Keystore access is temporarily restricted; stored key remains intact."
             )
         } catch (_: BadPaddingException) {
             val cleared = safeRemoveCorruptedEntry(slotKey)
@@ -718,6 +747,10 @@ class ApiKeyVault(context: Context) {
             if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
                 keyStore.deleteEntry(MASTER_KEY_ALIAS)
             }
+        } catch (_: IOException) {
+            // Best-effort cleanup; never allow cleanup exceptions to escape.
+        } catch (_: SecurityException) {
+            // Best-effort cleanup; never allow cleanup exceptions to escape.
         } catch (_: KeyStoreException) {
             // Best-effort cleanup when vault has no remaining encrypted entries.
         } catch (_: GeneralSecurityException) {
