@@ -3,18 +3,26 @@ package com.tuhin118.morvax.di
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.tuhin118.morvax.ai.manager.AiProviderConfigRepository
+import com.tuhin118.morvax.ai.manager.AiProviderManager
+import com.tuhin118.morvax.ai.network.AiHttpClient
+import com.tuhin118.morvax.ai.providers.GeminiProviderAdapter
+import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.system.ConnectivityMonitor
 import com.tuhin118.morvax.core.system.DeviceDiagnostics
 import com.tuhin118.morvax.data.local.MorvaxDbHelper
 import com.tuhin118.morvax.data.repository.ConversationRepository
 import com.tuhin118.morvax.data.repository.MemoryRepository
 import com.tuhin118.morvax.data.repository.PreferencesRepository
+import com.tuhin118.morvax.intent.engine.IntentUnderstandingEngine
+import com.tuhin118.morvax.intent.validator.IntentResponseValidator
 import com.tuhin118.morvax.ui.workspace.MorvaxWorkspaceViewModel
 
 class AppContainer(context: Context) {
 
     private val appContext: Context = context.applicationContext
 
+    // Phase 1 Core Data & System Singletons
     val dbHelper: MorvaxDbHelper by lazy {
         MorvaxDbHelper(appContext)
     }
@@ -37,6 +45,43 @@ class AppContainer(context: Context) {
 
     val deviceDiagnostics: DeviceDiagnostics by lazy {
         DeviceDiagnostics(appContext)
+    }
+
+    // Phase 2 Security, AI Provider & Intent Singletons
+    val apiKeyVault: ApiKeyVault by lazy {
+        ApiKeyVault(appContext)
+    }
+
+    val aiProviderConfigRepository: AiProviderConfigRepository by lazy {
+        AiProviderConfigRepository(appContext)
+    }
+
+    val aiHttpClient: AiHttpClient by lazy {
+        AiHttpClient()
+    }
+
+    val geminiProviderAdapter: GeminiProviderAdapter by lazy {
+        GeminiProviderAdapter(aiHttpClient)
+    }
+
+    val aiProviderManager: AiProviderManager by lazy {
+        AiProviderManager(
+            configRepository = aiProviderConfigRepository,
+            apiKeyVault = apiKeyVault,
+            connectivityMonitor = connectivityMonitor,
+            registeredProviders = listOf(geminiProviderAdapter)
+        )
+    }
+
+    val intentResponseValidator: IntentResponseValidator by lazy {
+        IntentResponseValidator()
+    }
+
+    val intentUnderstandingEngine: IntentUnderstandingEngine by lazy {
+        IntentUnderstandingEngine(
+            aiProviderManager = aiProviderManager,
+            responseValidator = intentResponseValidator
+        )
     }
 
     val workspaceViewModelFactory: ViewModelProvider.Factory =

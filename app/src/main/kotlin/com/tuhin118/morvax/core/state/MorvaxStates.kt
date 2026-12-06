@@ -1,9 +1,14 @@
 package com.tuhin118.morvax.core.state
 
 import androidx.compose.runtime.Immutable
+import com.tuhin118.morvax.ai.model.AiBounds
+import com.tuhin118.morvax.ai.model.AiErrorType
+import com.tuhin118.morvax.ai.model.AiProviderId
+import com.tuhin118.morvax.core.security.VaultKeyStatus
 import com.tuhin118.morvax.data.model.ChatMessage
 import com.tuhin118.morvax.data.model.MemoryEntry
 import com.tuhin118.morvax.data.model.UserPreferences
+import com.tuhin118.morvax.intent.model.IntentType
 
 enum class MorvaxActivityState {
     IDLE,
@@ -20,6 +25,14 @@ enum class ConnectionMode {
     ONLINE,
     DEGRADED,
     OFFLINE
+}
+
+enum class AiProcessingPhase {
+    IDLE,
+    ANALYZING_INTENT_AND_REPLY,
+    AWAITING_CLARIFICATION,
+    COMPLETED,
+    FAILED
 }
 
 enum class PerformanceProfile(val label: String, val description: String) {
@@ -75,6 +88,53 @@ sealed interface MorvaxControlEvent {
     data object DismissNotice : MorvaxControlEvent
 }
 
+/**
+ * AI configuration and error-control events prepared for Step 5 ViewModel & Settings UI wiring.
+ * Kept separate from [MorvaxControlEvent] in Step 4 so the untouched Phase 1 ViewModel remains
+ * exhaustively compilable.
+ */
+sealed interface MorvaxAiControlEvent {
+    data class SaveApiKey(val rawApiKey: String) : MorvaxAiControlEvent
+    data object ClearApiKey : MorvaxAiControlEvent
+    data class UpdateModelId(val modelId: String) : MorvaxAiControlEvent
+    data class UpdateTimeouts(val connectTimeoutMs: Int, val readTimeoutMs: Int) : MorvaxAiControlEvent
+    data class UpdateMaxOutputTokens(val maxOutputTokens: Int) : MorvaxAiControlEvent
+    data object RefreshAiStatus : MorvaxAiControlEvent
+    data object DismissAiError : MorvaxAiControlEvent
+    data object ClearClarificationState : MorvaxAiControlEvent
+}
+
+@Immutable
+data class ActiveAiProviderUiState(
+    val providerId: AiProviderId = AiProviderId.GEMINI,
+    val providerDisplayName: String = AiProviderId.GEMINI.displayName,
+    val modelId: String = AiProviderId.GEMINI.defaultModelId,
+    val keyStatus: VaultKeyStatus = VaultKeyStatus.MISSING,
+    val connectTimeoutMs: Int = AiBounds.DEFAULT_CONNECT_TIMEOUT_MS,
+    val readTimeoutMs: Int = AiBounds.DEFAULT_READ_TIMEOUT_MS,
+    val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS
+) {
+    val hasUsableKey: Boolean
+        get() = keyStatus == VaultKeyStatus.PRESENT
+}
+
+@Immutable
+data class IntentUiSnapshot(
+    val intentType: IntentType,
+    val confidence: Float,
+    val interpretedGoal: String,
+    val requiresClarification: Boolean,
+    val clarificationPrompt: String?,
+    val isAdvisoryConfidenceOnly: Boolean = true
+)
+
+@Immutable
+data class AiErrorUiState(
+    val errorType: AiErrorType,
+    val httpStatusCode: Int? = null,
+    val userMessage: String
+)
+
 @Immutable
 data class DeviceDiagnosticSnapshot(
     val deviceModel: String = "",
@@ -100,5 +160,10 @@ data class MorvaxWorkspaceUiState(
     val memoryItems: List<MemoryEntry> = emptyList(),
     val preferences: UserPreferences = UserPreferences(),
     val diagnostics: DeviceDiagnosticSnapshot = DeviceDiagnosticSnapshot(),
-    val transientNotice: String? = null
+    val transientNotice: String? = null,
+    val aiProcessingPhase: AiProcessingPhase = AiProcessingPhase.IDLE,
+    val activeAiProvider: ActiveAiProviderUiState = ActiveAiProviderUiState(),
+    val lastIntentSnapshot: IntentUiSnapshot? = null,
+    val activeClarificationPrompt: String? = null,
+    val aiErrorState: AiErrorUiState? = null
 )

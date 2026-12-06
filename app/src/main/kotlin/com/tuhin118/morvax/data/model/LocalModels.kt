@@ -6,7 +6,20 @@ import com.tuhin118.morvax.core.state.ReducedMotionSetting
 
 enum class MessageRole {
     USER,
-    SYSTEM_LOCAL
+    SYSTEM_LOCAL,
+    ASSISTANT_AI
+}
+
+enum class LocalCommandType(val commandText: String) {
+    STATUS("/status"),
+    DIAGNOSTICS("/diagnostics");
+
+    companion object {
+        fun match(rawInput: String): LocalCommandType? {
+            val normalized = rawInput.trim()
+            return entries.firstOrNull { it.commandText.equals(normalized, ignoreCase = true) }
+        }
+    }
 }
 
 @Immutable
