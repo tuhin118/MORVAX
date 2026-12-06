@@ -70,10 +70,10 @@ class IntentResponseValidator {
         if (trimmedGoal.isEmpty()) {
             return ValidationOutcome.Invalid("Field interpretedGoal must not be empty.")
         }
-        val boundedGoal = if (trimmedGoal.length > IntentBounds.MAX_INTERPRETED_GOAL_CHARS) {
-            trimmedGoal.take(IntentBounds.MAX_INTERPRETED_GOAL_CHARS)
-        } else {
-            trimmedGoal
+        if (trimmedGoal.length > IntentBounds.MAX_INTERPRETED_GOAL_CHARS) {
+            return ValidationOutcome.Invalid(
+                "Field interpretedGoal exceeds the ${IntentBounds.MAX_INTERPRETED_GOAL_CHARS} character limit."
+            )
         }
 
         val rawRequiresClarification = root.opt(FIELD_REQUIRES_CLARIFICATION)
@@ -145,7 +145,7 @@ class IntentResponseValidator {
                 intentType = resolvedIntent,
                 confidence = clampedConfidence,
                 originalInput = originalInput,
-                interpretedGoal = boundedGoal,
+                interpretedGoal = trimmedGoal,
                 requiresClarification = effectiveRequiresClarification,
                 clarificationPrompt = finalClarificationPrompt,
                 assistantReply = finalAssistantReply,

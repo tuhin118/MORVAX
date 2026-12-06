@@ -27,21 +27,22 @@ class IntentUnderstandingEngine(
     ): IntentEngineResult {
         currentCoroutineContext().ensureActive()
 
+        // Validate original raw input length BEFORE trimming.
+        if (userInput.length > AiBounds.MAX_USER_INPUT_CHARS) {
+            return IntentEngineResult.Failure(
+                AiError(
+                    type = AiErrorType.INVALID_REQUEST,
+                    userMessage = "User input exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit."
+                )
+            )
+        }
+
         val trimmedInput = userInput.trim()
         if (trimmedInput.isEmpty()) {
             return IntentEngineResult.Failure(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
                     userMessage = "Input message cannot be empty."
-                )
-            )
-        }
-
-        if (trimmedInput.length > AiBounds.MAX_USER_INPUT_CHARS) {
-            return IntentEngineResult.Failure(
-                AiError(
-                    type = AiErrorType.INVALID_REQUEST,
-                    userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit."
                 )
             )
         }
