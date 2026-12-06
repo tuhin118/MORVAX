@@ -94,7 +94,11 @@ class AppContainer(context: Context) {
                         conversationRepository = conversationRepository,
                         memoryRepository = memoryRepository,
                         connectivityMonitor = connectivityMonitor,
-                        deviceDiagnostics = deviceDiagnostics
+                        deviceDiagnostics = deviceDiagnostics,
+                        apiKeyVault = apiKeyVault,
+                        aiProviderConfigRepository = aiProviderConfigRepository,
+                        aiProviderManager = aiProviderManager,
+                        intentUnderstandingEngine = intentUnderstandingEngine
                     ) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -33,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -48,8 +50,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.tuhin118.morvax.ai.model.AiBounds
+import com.tuhin118.morvax.core.state.AiErrorUiState
+import com.tuhin118.morvax.core.state.IntentUiSnapshot
 import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
+import com.tuhin118.morvax.data.model.MessageRole
 import com.tuhin118.morvax.ui.components.DarkGlassCard
 import com.tuhin118.morvax.ui.components.MessageBubbleCard
 import com.tuhin118.morvax.ui.components.MorvaxAiCoreStage
@@ -60,6 +66,7 @@ import com.tuhin118.morvax.ui.settings.MorvaxSettingsSheet
 import com.tuhin118.morvax.ui.theme.LocalMorvaxColors
 import com.tuhin118.morvax.ui.theme.LocalMorvaxMotionConfig
 import com.tuhin118.morvax.ui.theme.MorvaxTelemetryLabelStyle
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -111,7 +118,7 @@ fun MorvaxWorkspaceScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             TopTelemetryBar(
                 connectionMode = uiState.connectionMode,
-                profileLabel = motionConfig.effectiveProfile.name,
+                profileLabel = "${uiState.activeAiProvider.providerId.name} • ${motionConfig.effectiveProfile.name}",
                 onOpenSettings = {
                     onEvent(MorvaxControlEvent.RefreshSystemInfo)
                     showSettingsSheet = true
@@ -132,6 +139,8 @@ fun MorvaxWorkspaceScreen(
             ) {
                 if (uiState.messages.isEmpty()) {
                     EmptyWorkspaceWelcomeCard(
+                        hasUsableKey = uiState.activeAiProvider.hasUsableKey,
+                        modelId = uiState.activeAiProvider.modelId,
                         modifier = Modifier
                             .align(Alignment.Center)
                             .padding(horizontal = 16.dp)
@@ -147,18 +156,43 @@ fun MorvaxWorkspaceScreen(
                             key = { it.id },
                             contentType = { it.role }
                         ) { message ->
-                            MessageBubbleCard(
-                                message = message,
-                                onCopy = { text ->
-                                    copyToClipboard(context, text)
-                                },
-                                onDelete = { id ->
-                                    onEvent(MorvaxControlEvent.DeleteMessage(id))
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (message.role == MessageRole.ASSISTANT_AI) {
+                                    Text(
+                                        text = "AI RESPONSE • ${message.activityTag}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.neonGreen,
+                                        modifier = Modifier.padding(start = 16.dp, top = 4.dp)
+                                    )
                                 }
-                            )
+                                MessageBubbleCard(
+                                    message = message,
+                                    onCopy = { text ->
+                                        copyToClipboard(context, text)
+                                    },
+                                    onDelete = { id ->
+                                        onEvent(MorvaxControlEvent.DeleteMessage(id))
+                                    }
+                                )
+                            }
                         }
                     }
                 }
+            }
+
+            uiState.activeClarificationPrompt?.let { prompt ->
+                ClarificationBanner(
+                    prompt = prompt,
+                    intentSnapshot = uiState.lastIntentSnapshot,
+                    onDismiss = { onEvent(MorvaxControlEvent.ClearClarificationState) }
+                )
+            }
+
+            uiState.aiErrorState?.let { errorState ->
+                AiErrorBanner(
+                    error = errorState,
+                    onDismiss = { onEvent(MorvaxControlEvent.DismissAiError) }
+                )
             }
 
             UnifiedInputDock(
@@ -181,26 +215,119 @@ fun MorvaxWorkspaceScreen(
 }
 
 @Composable
-private fun EmptyWorkspaceWelcomeCard(modifier: Modifier = Modifier) {
+private fun EmptyWorkspaceWelcomeCard(
+    hasUsableKey: Boolean,
+    modelId: String,
+    modifier: Modifier = Modifier
+) {
     val colors = LocalMorvaxColors.current
     DarkGlassCard(modifier = modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "MORVAX // PHASE 1 LOCAL FOUNDATION",
+                text = "MORVAX // PHASE 2 AI & INTENT ENGINE",
                 style = MorvaxTelemetryLabelStyle,
                 color = colors.neonGreen
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Welcome. This is MORVAX's unified interface and local memory foundation.",
+                text = "Welcome. MORVAX is ready for unified conversation and intent analysis.",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary
             )
             Spacer(modifier = Modifier.height(6.dp))
+            val statusSummary = if (hasUsableKey) {
+                "Google Gemini ($modelId) is configured. Send a message below, or type /status or /diagnostics for local telemetry."
+            } else {
+                "Open the top Settings icon to save your Gemini API key. Local commands (/status, /diagnostics) work offline without an API key."
+            }
             Text(
-                text = "Enter any message below to test local SQLite storage, or type /status to inspect device diagnostics. Use the top settings icon to manage the Memory Control Center and Performance Profile.",
+                text = statusSummary,
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun ClarificationBanner(
+    prompt: String,
+    intentSnapshot: IntentUiSnapshot?,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    val confidenceText = intentSnapshot?.let {
+        String.format(Locale.US, "%.2f", it.confidence)
+    }
+    DarkGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        borderColor = colors.warningAmber,
+        backgroundColor = colors.glassSurface
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val label = if (intentSnapshot != null) {
+                    "CLARIFICATION • ${intentSnapshot.intentType.name} ($confidenceText)"
+                } else {
+                    "CLARIFICATION NEEDED"
+                }
+                Text(
+                    text = label,
+                    style = MorvaxTelemetryLabelStyle,
+                    color = colors.warningAmber
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = colors.textSecondary)
+                }
+            }
+            Text(
+                text = prompt,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textPrimary
+            )
+        }
+    }
+}
+
+@Composable
+private fun AiErrorBanner(
+    error: AiErrorUiState,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    val httpSuffix = error.httpStatusCode?.let { " • HTTP $it" } ?: ""
+    DarkGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        borderColor = colors.errorRed,
+        backgroundColor = colors.glassSurface
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${error.errorType.name}$httpSuffix",
+                    style = MorvaxTelemetryLabelStyle,
+                    color = colors.errorRed
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = colors.textSecondary)
+                }
+            }
+            Text(
+                text = error.userMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textPrimary
             )
         }
     }
@@ -216,6 +343,7 @@ private fun UnifiedInputDock(
 ) {
     val colors = LocalMorvaxColors.current
     val canSend = draftText.isNotBlank() && !isOperationActive
+    val isOverLimit = draftText.length > AiBounds.MAX_USER_INPUT_CHARS
 
     Surface(
         modifier = Modifier
@@ -223,74 +351,84 @@ private fun UnifiedInputDock(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         color = colors.glassSurface,
         shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, colors.borderSubtle)
+        border = BorderStroke(1.dp, if (isOverLimit) colors.errorRed else colors.borderSubtle)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            OutlinedTextField(
-                value = draftText,
-                onValueChange = onTextChange,
-                modifier = Modifier.weight(1f),
-                enabled = !isOperationActive,
-                maxLines = 4,
-                placeholder = {
-                    Text(
-                        text = "Enter a message or /status...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.textSecondary
-                    )
-                },
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.neonGreen,
-                    unfocusedBorderColor = colors.borderDim,
-                    cursorColor = colors.neonGreen,
-                    focusedContainerColor = colors.surfaceDark,
-                    unfocusedContainerColor = colors.surfaceDark
-                ),
-                shape = RoundedCornerShape(14.dp)
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            if (isOperationActive) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.errorRed.copy(alpha = 0.22f))
-                        .border(1.dp, colors.errorRed, RoundedCornerShape(14.dp))
-                        .clickable(onClick = onCancel)
-                        .semantics { contentDescription = "Cancel active operation" },
-                    contentAlignment = Alignment.Center
-                ) {
-                    MorvaxStopIcon(tint = colors.errorRed)
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            if (canSend) colors.neonGreen else colors.dimGreen.copy(alpha = 0.4f)
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = onTextChange,
+                    modifier = Modifier.weight(1f),
+                    enabled = !isOperationActive,
+                    maxLines = 4,
+                    placeholder = {
+                        Text(
+                            text = "Ask MORVAX or type /status...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textSecondary
                         )
-                        .border(
-                            width = 1.dp,
-                            color = if (canSend) colors.neonGreen else colors.borderDim,
-                            shape = RoundedCornerShape(14.dp)
+                    },
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = if (isOverLimit) colors.errorRed else colors.neonGreen,
+                        unfocusedBorderColor = if (isOverLimit) colors.errorRed else colors.borderDim,
+                        cursorColor = colors.neonGreen,
+                        focusedContainerColor = colors.surfaceDark,
+                        unfocusedContainerColor = colors.surfaceDark
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                if (isOperationActive) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.errorRed.copy(alpha = 0.22f))
+                            .border(1.dp, colors.errorRed, RoundedCornerShape(14.dp))
+                            .clickable(onClick = onCancel)
+                            .semantics { contentDescription = "Cancel active operation" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        MorvaxStopIcon(tint = colors.errorRed)
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (canSend) colors.neonGreen else colors.dimGreen.copy(alpha = 0.4f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (canSend) colors.neonGreen else colors.borderDim,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .clickable(enabled = canSend, onClick = onSend)
+                            .semantics { contentDescription = "Send message" },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        MorvaxSendIcon(
+                            tint = if (canSend) colors.deepBackground else colors.textSecondary
                         )
-                        .clickable(enabled = canSend, onClick = onSend)
-                        .semantics { contentDescription = "Send message" },
-                    contentAlignment = Alignment.Center
-                ) {
-                    MorvaxSendIcon(
-                        tint = if (canSend) colors.deepBackground else colors.textSecondary
-                    )
+                    }
                 }
+            }
+
+            if (draftText.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "${draftText.length} / ${AiBounds.MAX_USER_INPUT_CHARS}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isOverLimit) colors.errorRed else colors.textSecondary,
+                    modifier = Modifier.align(Alignment.End)
+                )
             }
         }
     }

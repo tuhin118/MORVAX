@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +43,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.tuhin118.morvax.ai.model.AiBounds
+import com.tuhin118.morvax.core.security.VaultKeyStatus
 import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
 import com.tuhin118.morvax.core.state.PerformanceProfile
@@ -67,6 +74,37 @@ fun MorvaxSettingsSheet(
     val colors = LocalMorvaxColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val canMutate = !uiState.isOperationActive
+    val providerState = uiState.activeAiProvider
+
+    // Ephemeral local draft for API Key only; never persisted in ViewModel or UI State.
+    var apiKeyDraft by remember { mutableStateOf("") }
+    var showApiKeyText by remember { mutableStateOf(false) }
+    var confirmClearApiKey by remember { mutableStateOf(false) }
+
+    var modelIdDraft by remember { mutableStateOf(providerState.modelId) }
+    var connectTimeoutDraft by remember { mutableStateOf(providerState.connectTimeoutMs.toString()) }
+    var readTimeoutDraft by remember { mutableStateOf(providerState.readTimeoutMs.toString()) }
+    var maxTokensDraft by remember { mutableStateOf(providerState.maxOutputTokens.toString()) }
+    var localConfigInputError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(providerState.apiKeySaveSuccessCounter) {
+        if (providerState.apiKeySaveSuccessCounter > 0L) {
+            apiKeyDraft = ""
+            showApiKeyText = false
+        }
+    }
+
+    LaunchedEffect(
+        providerState.modelId,
+        providerState.connectTimeoutMs,
+        providerState.readTimeoutMs,
+        providerState.maxOutputTokens
+    ) {
+        modelIdDraft = providerState.modelId
+        connectTimeoutDraft = providerState.connectTimeoutMs.toString()
+        readTimeoutDraft = providerState.readTimeoutMs.toString()
+        maxTokensDraft = providerState.maxOutputTokens.toString()
+    }
 
     var showMemoryEditor by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<MemoryEntry?>(null) }
@@ -92,7 +130,7 @@ fun MorvaxSettingsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "MORVAX CONTROL & MEMORY",
+                    text = "MORVAX CONTROL & AI SETTINGS",
                     style = MaterialTheme.typography.titleSmall,
                     color = colors.neonGreen
                 )
@@ -110,6 +148,305 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
+            // 1. AI PROVIDER CONFIGURATION Section
+            SectionLabel("AI PROVIDER CONFIGURATION")
+            Spacer(modifier = Modifier.height(6.dp))
+            DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Provider: ${providerState.providerDisplayName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = providerState.keyStatusDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when (providerState.keyStatus) {
+                                    VaultKeyStatus.PRESENT -> colors.neonGreen
+                                    VaultKeyStatus.MISSING -> colors.warningAmber
+                                    else -> colors.errorRed
+                                }
+                            )
+                        }
+                        Text(
+                            text = providerState.keyStatusLabel.uppercase(),
+                            style = MorvaxTelemetryLabelStyle,
+                            color = when (providerState.keyStatus) {
+                                VaultKeyStatus.PRESENT -> colors.neonGreen
+                                VaultKeyStatus.MISSING -> colors.warningAmber
+                                else -> colors.errorRed
+                            }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !providerState.isKeyOperationInProgress,
+                        singleLine = true,
+                        label = { Text("Gemini API Key", color = colors.textSecondary) },
+                        placeholder = {
+                            Text(
+                                text = if (providerState.hasUsableKey) {
+                                    "Key Saved (enter new key to replace)"
+                                } else {
+                                    "Enter Gemini API key"
+                                },
+                                color = colors.textSecondary
+                            )
+                        },
+                        visualTransformation = if (showApiKeyText) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            TextButton(onClick = { showApiKeyText = !showApiKeyText }) {
+                                Text(
+                                    text = if (showApiKeyText) "Hide" else "Show",
+                                    color = colors.neonGreen
+                                )
+                            }
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.neonGreen,
+                            unfocusedBorderColor = colors.borderDim,
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary
+                        )
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onEvent(MorvaxControlEvent.SaveApiKey(apiKeyDraft)) },
+                            enabled = apiKeyDraft.isNotBlank() && !providerState.isKeyOperationInProgress,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.neonGreen,
+                                contentColor = colors.deepBackground
+                            )
+                        ) {
+                            Text(
+                                if (providerState.isKeyOperationInProgress) "Saving..." else "Save API Key"
+                            )
+                        }
+
+                        val canClearKey = providerState.keyStatus != VaultKeyStatus.MISSING &&
+                            !providerState.isKeyOperationInProgress
+                        OutlinedButton(
+                            onClick = { confirmClearApiKey = true },
+                            enabled = canClearKey,
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (canClearKey) colors.errorRed else colors.borderDim
+                            )
+                        ) {
+                            Text(
+                                text = "Clear API Key",
+                                color = if (canClearKey) colors.errorRed else colors.textSecondary
+                            )
+                        }
+                    }
+
+                    providerState.vaultFeedbackMessage?.let { msg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (providerState.vaultFeedbackIsError) colors.errorRed else colors.neonGreen
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Model ID Config
+                    OutlinedTextField(
+                        value = modelIdDraft,
+                        onValueChange = {
+                            modelIdDraft = it
+                            localConfigInputError = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !providerState.isConfigOperationInProgress,
+                        singleLine = true,
+                        label = { Text("Gemini Model ID", color = colors.textSecondary) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.neonGreen,
+                            unfocusedBorderColor = colors.borderDim,
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        onClick = {
+                            localConfigInputError = null
+                            onEvent(MorvaxControlEvent.UpdateModelId(modelIdDraft))
+                        },
+                        enabled = modelIdDraft.isNotBlank() && !providerState.isConfigOperationInProgress,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.dimGreen,
+                            contentColor = colors.neonGreen
+                        )
+                    ) {
+                        Text("Save Model ID")
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Timeouts Config
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = connectTimeoutDraft,
+                            onValueChange = {
+                                connectTimeoutDraft = it
+                                localConfigInputError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !providerState.isConfigOperationInProgress,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            label = { Text("Connect (5k-30k ms)", color = colors.textSecondary) },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.neonGreen,
+                                unfocusedBorderColor = colors.borderDim,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary
+                            )
+                        )
+                        OutlinedTextField(
+                            value = readTimeoutDraft,
+                            onValueChange = {
+                                readTimeoutDraft = it
+                                localConfigInputError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !providerState.isConfigOperationInProgress,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            label = { Text("Read (10k-60k ms)", color = colors.textSecondary) },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.neonGreen,
+                                unfocusedBorderColor = colors.borderDim,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary
+                            )
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val connectMs = connectTimeoutDraft.trim().toIntOrNull()
+                            val readMs = readTimeoutDraft.trim().toIntOrNull()
+                            when {
+                                connectMs == null || readMs == null -> {
+                                    localConfigInputError = "Enter valid integer values for timeouts."
+                                }
+                                connectMs !in AiBounds.MIN_CONNECT_TIMEOUT_MS..AiBounds.MAX_CONNECT_TIMEOUT_MS -> {
+                                    localConfigInputError = "Connect timeout must be between ${AiBounds.MIN_CONNECT_TIMEOUT_MS} and ${AiBounds.MAX_CONNECT_TIMEOUT_MS} ms."
+                                }
+                                readMs !in AiBounds.MIN_READ_TIMEOUT_MS..AiBounds.MAX_READ_TIMEOUT_MS -> {
+                                    localConfigInputError = "Read timeout must be between ${AiBounds.MIN_READ_TIMEOUT_MS} and ${AiBounds.MAX_READ_TIMEOUT_MS} ms."
+                                }
+                                else -> {
+                                    localConfigInputError = null
+                                    onEvent(MorvaxControlEvent.UpdateTimeouts(connectMs, readMs))
+                                }
+                            }
+                        },
+                        enabled = !providerState.isConfigOperationInProgress,
+                        modifier = Modifier.fillMaxWidth(),
+                        border = BorderStroke(1.dp, colors.borderSubtle)
+                    ) {
+                        Text("Save Timeouts", color = colors.neonGreen)
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Max Output Tokens Config
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = maxTokensDraft,
+                            onValueChange = {
+                                maxTokensDraft = it
+                                localConfigInputError = null
+                            },
+                            modifier = Modifier.weight(1f),
+                            enabled = !providerState.isConfigOperationInProgress,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            label = {
+                                Text(
+                                    "Max Output Tokens (${AiBounds.MIN_OUTPUT_TOKENS}-${AiBounds.MAX_OUTPUT_TOKENS})",
+                                    color = colors.textSecondary
+                                )
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.neonGreen,
+                                unfocusedBorderColor = colors.borderDim,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary
+                            )
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val tokens = maxTokensDraft.trim().toIntOrNull()
+                                if (tokens == null || tokens !in AiBounds.MIN_OUTPUT_TOKENS..AiBounds.MAX_OUTPUT_TOKENS) {
+                                    localConfigInputError = "Max output tokens must be between ${AiBounds.MIN_OUTPUT_TOKENS} and ${AiBounds.MAX_OUTPUT_TOKENS}."
+                                } else {
+                                    localConfigInputError = null
+                                    onEvent(MorvaxControlEvent.UpdateMaxOutputTokens(tokens))
+                                }
+                            },
+                            enabled = !providerState.isConfigOperationInProgress,
+                            border = BorderStroke(1.dp, colors.borderSubtle)
+                        ) {
+                            Text("Save", color = colors.neonGreen)
+                        }
+                    }
+
+                    localConfigInputError?.let { err ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(err, style = MaterialTheme.typography.bodyMedium, color = colors.errorRed)
+                    }
+
+                    providerState.configFeedbackMessage?.let { msg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (providerState.configFeedbackIsError) colors.errorRed else colors.neonGreen
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 2. Performance Profile Section
             SectionLabel("PERFORMANCE PROFILE")
             Spacer(modifier = Modifier.height(6.dp))
             PerformanceProfile.entries.forEach { profile ->
@@ -125,6 +462,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
+            // 3. Reduced Motion Section
             SectionLabel("REDUCED MOTION & ACCESSIBILITY")
             Spacer(modifier = Modifier.height(6.dp))
             Row(
@@ -158,6 +496,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            // 4. Memory Control Center (Explicit Consent CRUD)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -232,6 +571,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // 5. Local Data Controls
             SectionLabel("LOCAL DATA CONTROLS")
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -271,6 +611,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            // 6. Device Diagnostics & Phase 2 Capability Status
             SectionLabel("DEVICE DIAGNOSTICS & CAPABILITY STATUS")
             Spacer(modifier = Modifier.height(6.dp))
             DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -283,13 +624,42 @@ fun MorvaxSettingsSheet(
                     Text("ConnectionMode: ${uiState.connectionMode.name} | PowerSave: ${d.isPowerSaveMode}", style = MorvaxTelemetryValueStyle, color = colors.textSecondary)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Inactive in Phase 1: Cloud AI (Phase 2), Tools (Phase 3), Shizuku (Phase 4), Voice (Phase 5), Screen Intelligence (Phase 6).",
+                        text = "Active in Phase 2: Gemini AI & Intent Understanding. Inactive: Tools (Phase 3), Shizuku (Phase 4), Voice (Phase 5), Screen Intelligence (Phase 6).",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textSecondary
                     )
                 }
             }
         }
+    }
+
+    if (confirmClearApiKey) {
+        AlertDialog(
+            onDismissRequest = { confirmClearApiKey = false },
+            containerColor = colors.surfaceDark,
+            title = { Text("Clear Gemini API Key?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "This will remove the encrypted Gemini API key from Android Keystore storage on this device.",
+                    color = colors.textSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onEvent(MorvaxControlEvent.ClearApiKey)
+                        confirmClearApiKey = false
+                    },
+                    enabled = !providerState.isKeyOperationInProgress,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errorRed)
+                ) { Text("Clear Key", color = colors.textPrimary) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearApiKey = false }) {
+                    Text("Cancel", color = colors.textSecondary)
+                }
+            }
+        )
     }
 
     if (showMemoryEditor) {

@@ -86,22 +86,17 @@ sealed interface MorvaxControlEvent {
     data object ClearAllMemory : MorvaxControlEvent
     data object RefreshSystemInfo : MorvaxControlEvent
     data object DismissNotice : MorvaxControlEvent
-}
 
-/**
- * AI configuration and error-control events prepared for Step 5 ViewModel & Settings UI wiring.
- * Kept separate from [MorvaxControlEvent] in Step 4 so the untouched Phase 1 ViewModel remains
- * exhaustively compilable.
- */
-sealed interface MorvaxAiControlEvent {
-    data class SaveApiKey(val rawApiKey: String) : MorvaxAiControlEvent
-    data object ClearApiKey : MorvaxAiControlEvent
-    data class UpdateModelId(val modelId: String) : MorvaxAiControlEvent
-    data class UpdateTimeouts(val connectTimeoutMs: Int, val readTimeoutMs: Int) : MorvaxAiControlEvent
-    data class UpdateMaxOutputTokens(val maxOutputTokens: Int) : MorvaxAiControlEvent
-    data object RefreshAiStatus : MorvaxAiControlEvent
-    data object DismissAiError : MorvaxAiControlEvent
-    data object ClearClarificationState : MorvaxAiControlEvent
+    // Phase 2 AI Provider, Key Vault & Error Control Events
+    data class SaveApiKey(val rawApiKey: String) : MorvaxControlEvent
+    data object ClearApiKey : MorvaxControlEvent
+    data class UpdateModelId(val modelId: String) : MorvaxControlEvent
+    data class UpdateTimeouts(val connectTimeoutMs: Int, val readTimeoutMs: Int) : MorvaxControlEvent
+    data class UpdateMaxOutputTokens(val maxOutputTokens: Int) : MorvaxControlEvent
+    data object RefreshAiStatus : MorvaxControlEvent
+    data object DismissAiError : MorvaxControlEvent
+    data object ClearClarificationState : MorvaxControlEvent
+    data object DismissProviderFeedback : MorvaxControlEvent
 }
 
 @Immutable
@@ -112,10 +107,37 @@ data class ActiveAiProviderUiState(
     val keyStatus: VaultKeyStatus = VaultKeyStatus.MISSING,
     val connectTimeoutMs: Int = AiBounds.DEFAULT_CONNECT_TIMEOUT_MS,
     val readTimeoutMs: Int = AiBounds.DEFAULT_READ_TIMEOUT_MS,
-    val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS
+    val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS,
+    val isKeyOperationInProgress: Boolean = false,
+    val isConfigOperationInProgress: Boolean = false,
+    val apiKeySaveSuccessCounter: Long = 0L,
+    val vaultFeedbackMessage: String? = null,
+    val vaultFeedbackIsError: Boolean = false,
+    val configFeedbackMessage: String? = null,
+    val configFeedbackIsError: Boolean = false
 ) {
     val hasUsableKey: Boolean
         get() = keyStatus == VaultKeyStatus.PRESENT
+
+    val keyStatusLabel: String
+        get() = when (keyStatus) {
+            VaultKeyStatus.PRESENT -> "Saved"
+            VaultKeyStatus.MISSING -> "Missing"
+            VaultKeyStatus.CORRUPTED,
+            VaultKeyStatus.UNRECOVERABLE,
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE,
+            VaultKeyStatus.STORAGE_UNCERTAIN -> "Unavailable"
+        }
+
+    val keyStatusDetail: String
+        get() = when (keyStatus) {
+            VaultKeyStatus.PRESENT -> "Key Saved (Encrypted via Android Keystore)"
+            VaultKeyStatus.MISSING -> "No API key stored"
+            VaultKeyStatus.CORRUPTED -> "Unavailable (Stored entry corrupted; save key again)"
+            VaultKeyStatus.UNRECOVERABLE -> "Unavailable (Key unrecoverable; clear and save key again)"
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE -> "Unavailable (Keystore temporarily busy)"
+            VaultKeyStatus.STORAGE_UNCERTAIN -> "Unavailable (Storage state uncertain)"
+        }
 }
 
 @Immutable
