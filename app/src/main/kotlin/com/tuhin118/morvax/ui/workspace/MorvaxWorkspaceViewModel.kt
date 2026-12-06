@@ -151,14 +151,14 @@ class MorvaxWorkspaceViewModel(
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
                             activityState = MorvaxActivityState.ERROR,
                             isOperationActive = false,
                             statusDetail = "Database initialization failed",
-                            transientNotice = e.message ?: "Local database failed to initialize."
+                            transientNotice = "Local database failed to initialize."
                         )
                     }
                 }
@@ -298,7 +298,7 @@ class MorvaxWorkspaceViewModel(
                 val connectionMode = connectivityMonitor.connectionMode.value
                 val connTag = connectionMode.name
 
-                // Step 3: Persist USER message to SQLite.
+                // Persist USER message to SQLite.
                 conversationRepository.appendMessage(
                     threadId = threadId,
                     role = MessageRole.USER,
@@ -310,7 +310,7 @@ class MorvaxWorkspaceViewModel(
                 currentCoroutineContext().ensureActive()
                 if (!isCurrentToken(token)) return@launch
 
-                // Step 4: Local Command Priority (/status and /diagnostics never hit AI API).
+                // Local Command Priority (/status and /diagnostics never hit AI API).
                 val localCommand = LocalCommandType.match(trimmedInput)
                 if (localCommand != null) {
                     val diagnosticReply = buildLocalDiagnosticsReply(connectionMode)
@@ -336,7 +336,7 @@ class MorvaxWorkspaceViewModel(
                     return@launch
                 }
 
-                // Step 5: Block Cloud AI when OFFLINE or DEGRADED.
+                // Block Cloud AI when OFFLINE or DEGRADED.
                 if (connectionMode != ConnectionMode.ONLINE) {
                     val offlineMsg = if (connectionMode == ConnectionMode.OFFLINE) {
                         "Device is offline. Cloud AI is unavailable; message saved locally. Local commands (/status, /diagnostics) remain available."
@@ -367,7 +367,7 @@ class MorvaxWorkspaceViewModel(
                     return@launch
                 }
 
-                // Step 6: Build bounded AI context from ConversationRepository (excludes SYSTEM_LOCAL).
+                // Build bounded AI context from ConversationRepository (excludes SYSTEM_LOCAL).
                 val persistedContext = conversationRepository.getPersistedAiContext(threadId)
                 val priorHistory = if (persistedContext.lastOrNull()?.role == AiRole.USER) {
                     persistedContext.dropLast(1)
@@ -386,7 +386,7 @@ class MorvaxWorkspaceViewModel(
                     )
                 }
 
-                // Step 7: Single-request IntentUnderstandingEngine call (no auto-retry).
+                // Single-request IntentUnderstandingEngine call (no auto-retry).
                 val engineResult = intentUnderstandingEngine.analyze(
                     userInput = trimmedInput,
                     conversationHistory = priorHistory
@@ -411,7 +411,7 @@ class MorvaxWorkspaceViewModel(
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
@@ -421,7 +421,7 @@ class MorvaxWorkspaceViewModel(
                             statusDetail = "Operation failed",
                             aiErrorState = AiErrorUiState(
                                 errorType = AiErrorType.UNKNOWN,
-                                userMessage = e.message ?: "Unexpected error processing your request."
+                                userMessage = "An unexpected error occurred while processing your request."
                             )
                         )
                     }
@@ -699,8 +699,13 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
-                val fallbackStatus = runCatching { apiKeyVault.getGeminiKeyStatus() }
-                    .getOrDefault(_uiState.value.activeAiProvider.keyStatus)
+                val fallbackStatus = try {
+                    apiKeyVault.getGeminiKeyStatus()
+                } catch (innerCe: CancellationException) {
+                    throw innerCe
+                } catch (_: Exception) {
+                    _uiState.value.activeAiProvider.keyStatus
+                }
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -985,12 +990,12 @@ class MorvaxWorkspaceViewModel(
                 conversationRepository.deleteMessage(threadId, messageId)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Delete message failed",
-                        transientNotice = "Failed to delete message: ${e.message ?: "Database error"}"
+                        transientNotice = "Failed to delete message due to a local database error."
                     )
                 }
             }
@@ -1039,14 +1044,14 @@ class MorvaxWorkspaceViewModel(
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
                             activityState = MorvaxActivityState.ERROR,
                             isOperationActive = false,
-                            statusDetail = "Clear failed: ${e.message ?: "Database error"}",
-                            transientNotice = "Failed to clear conversation: ${e.message ?: "Database error"}"
+                            statusDetail = "Clear failed",
+                            transientNotice = "Failed to clear conversation due to a local database error."
                         )
                     }
                 }
@@ -1064,12 +1069,12 @@ class MorvaxWorkspaceViewModel(
                 preferencesRepository.setPerformanceProfile(profile)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Preferences save failed",
-                        transientNotice = "Failed to update performance profile: ${e.message ?: "Storage error"}"
+                        transientNotice = "Failed to update performance profile."
                     )
                 }
             }
@@ -1082,12 +1087,12 @@ class MorvaxWorkspaceViewModel(
                 preferencesRepository.setReducedMotion(setting)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Preferences save failed",
-                        transientNotice = "Failed to update reduced motion: ${e.message ?: "Storage error"}"
+                        transientNotice = "Failed to update reduced motion setting."
                     )
                 }
             }
@@ -1112,12 +1117,12 @@ class MorvaxWorkspaceViewModel(
                 _uiState.update { it.copy(transientNotice = "Memory saved with user consent.") }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Memory save failed",
-                        transientNotice = "Failed to save memory: ${e.message ?: "Database error"}"
+                        transientNotice = "Failed to save memory due to a local storage error."
                     )
                 }
             }
@@ -1143,12 +1148,12 @@ class MorvaxWorkspaceViewModel(
                 _uiState.update { it.copy(transientNotice = "Memory updated.") }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Memory update failed",
-                        transientNotice = "Failed to update memory: ${e.message ?: "Database error"}"
+                        transientNotice = "Failed to update memory due to a local storage error."
                     )
                 }
             }
@@ -1168,12 +1173,12 @@ class MorvaxWorkspaceViewModel(
                 _uiState.update { it.copy(transientNotice = "Memory deleted.") }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Delete memory failed",
-                        transientNotice = "Failed to delete memory: ${e.message ?: "Database error"}"
+                        transientNotice = "Failed to delete memory due to a local storage error."
                     )
                 }
             }
@@ -1193,12 +1198,12 @@ class MorvaxWorkspaceViewModel(
                 _uiState.update { it.copy(transientNotice = "All consented memory cleared.") }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
                         statusDetail = "Clear memory failed",
-                        transientNotice = "Failed to clear all memory: ${e.message ?: "Database error"}"
+                        transientNotice = "Failed to clear all memory due to a local storage error."
                     )
                 }
             }
