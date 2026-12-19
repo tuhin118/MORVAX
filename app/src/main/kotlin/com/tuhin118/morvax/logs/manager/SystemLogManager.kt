@@ -16,6 +16,7 @@ import com.tuhin118.morvax.logs.sanitizer.SystemLogSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
@@ -23,6 +24,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,6 +38,7 @@ class SystemLogManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isActiveQueue = AtomicBoolean(true)
     private val clearEpoch = AtomicLong(0L)
+    private val clearCallMutex = Mutex()
 
     private val droppedNormalCount = AtomicLong(0L)
     private val droppedCriticalCount = AtomicLong(0L)
@@ -113,8 +118,16 @@ class SystemLogManager(
     }
 
     suspend fun clearAllLogs(): Boolean {
-        val nextEpoch = clearEpoch.incrementAndGet()
-        return repository.clearAllLogs(targetClearEpoch = nextEpoch)
+        return clearCallMutex.withLock {
+            val nextEpoch = clearEpoch.incrementAndGet()
+            try {
+                repository.clearAllLogs(targetClearEpoch = nextEpoch)
+            } finally {
+                withContext(NonCancellable) {
+                    repository.markClearEpochSettled(nextEpoch)
+                }
+            }
+        }
     }
 
     fun getStats(): SystemLogStats {
@@ -142,12 +155,10 @@ class SystemLogManager(
                     consecutiveCritical = 0
                 }
 
-                // Fast-skip buffered items superseded by an intervening clearAllLogs() call.
                 if (entry.clearEpoch < clearEpoch.get()) {
                     continue
                 }
 
-                // Repository also enforces activeClearEpoch under repositoryStateMutex.
                 repository.insertLog(entry)
             }
         }

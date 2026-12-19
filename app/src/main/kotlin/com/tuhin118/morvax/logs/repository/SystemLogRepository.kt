@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
@@ -32,6 +33,7 @@ class SystemLogRepository(
 
     private val repositoryStateMutex = Mutex()
     private var activeClearEpoch: Long = 0L
+    private val _settledClearEpoch = MutableStateFlow(0L)
 
     private val writesSincePrune = AtomicLong(0L)
     private val _dbWriteFailureCount = AtomicLong(0L)
@@ -64,6 +66,12 @@ class SystemLogRepository(
 
     suspend fun insertLog(entry: PendingSystemLog): LogInsertOutcome {
         return try {
+            // Wait OUTSIDE repositoryStateMutex if an in-flight clearAllLogs() has already
+            // advanced clearEpoch in SystemLogManager but has not finished clearing SQLite yet.
+            if (entry.clearEpoch > _settledClearEpoch.value) {
+                _settledClearEpoch.first { settled -> settled >= entry.clearEpoch }
+            }
+
             repositoryStateMutex.withLock {
                 if (entry.clearEpoch < activeClearEpoch) {
                     return@withLock LogInsertOutcome.SKIPPED_SUPERSEDED_BY_CLEAR
@@ -88,7 +96,6 @@ class SystemLogRepository(
                     val id = db.insertOrThrow(MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS, null, values)
 
                     if (shouldPrune) {
-                        // Use actual prune execution wall-clock time, not queued entry.timestampMs.
                         pruneExpiredAndExcessLocked(db, System.currentTimeMillis())
                         InsertTxOutcome.PrunedSnapshot(queryRecentFromDbLocked(db, RECENT_WINDOW_LIMIT))
                     } else {
@@ -195,6 +202,9 @@ class SystemLogRepository(
                     activeClearEpoch = targetClearEpoch
                 }
                 _recentLogs.value = emptyList()
+                if (targetClearEpoch > _settledClearEpoch.value) {
+                    _settledClearEpoch.value = targetClearEpoch
+                }
                 true
             }
         } catch (ce: CancellationException) {
@@ -208,6 +218,14 @@ class SystemLogRepository(
         } catch (_: RuntimeException) {
             _dbWriteFailureCount.incrementAndGet()
             false
+        }
+    }
+
+    suspend fun markClearEpochSettled(targetClearEpoch: Long) {
+        repositoryStateMutex.withLock {
+            if (targetClearEpoch > _settledClearEpoch.value) {
+                _settledClearEpoch.value = targetClearEpoch
+            }
         }
     }
 
