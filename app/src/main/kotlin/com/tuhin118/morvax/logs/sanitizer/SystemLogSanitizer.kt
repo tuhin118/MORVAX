@@ -22,7 +22,8 @@ class SystemLogSanitizer {
         source: SystemLogSource,
         metadata: Map<LogMetadataKey, LogScalar>,
         severityOverride: SystemLogSeverity? = null,
-        timestampMs: Long = System.currentTimeMillis()
+        timestampMs: Long = System.currentTimeMillis(),
+        clearEpoch: Long = 0L
     ): LogSanitizeResult {
         if (source.moduleId !in ALLOWED_SOURCES) {
             return LogSanitizeResult.Rejected("Unlisted event source.")
@@ -100,7 +101,8 @@ class SystemLogSanitizer {
                 eventSource = source.moduleId,
                 eventCode = eventCode.code,
                 shortDescription = description,
-                safeMetadataJson = serializedJson
+                safeMetadataJson = serializedJson,
+                clearEpoch = clearEpoch
             )
         )
     }

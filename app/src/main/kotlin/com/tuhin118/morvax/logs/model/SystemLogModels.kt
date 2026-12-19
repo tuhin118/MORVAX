@@ -234,7 +234,8 @@ data class PendingSystemLog(
     val eventSource: String,
     val eventCode: String,
     val shortDescription: String,
-    val safeMetadataJson: String?
+    val safeMetadataJson: String?,
+    val clearEpoch: Long = 0L
 )
 
 data class SystemLogEntry(

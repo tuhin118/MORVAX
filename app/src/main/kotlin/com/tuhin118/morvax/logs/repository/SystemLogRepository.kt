@@ -13,7 +13,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
+
+enum class LogInsertOutcome {
+    INSERTED,
+    SKIPPED_SUPERSEDED_BY_CLEAR,
+    FAILED_DB
+}
 
 class SystemLogRepository(
     private val systemDbHelper: MorvaxSystemDbHelper
@@ -22,6 +30,9 @@ class SystemLogRepository(
     private val _recentLogs = MutableStateFlow<List<SystemLogEntry>>(emptyList())
     val recentLogs: StateFlow<List<SystemLogEntry>> = _recentLogs.asStateFlow()
 
+    private val repositoryStateMutex = Mutex()
+    private var activeClearEpoch: Long = 0L
+
     private val writesSincePrune = AtomicLong(0L)
     private val _dbWriteFailureCount = AtomicLong(0L)
     val dbWriteFailureCount: Long
@@ -29,11 +40,14 @@ class SystemLogRepository(
 
     suspend fun initializeAndPrune(): Boolean {
         return try {
-            systemDbHelper.runWriteTransaction { db ->
-                pruneExpiredAndExcessLocked(db, System.currentTimeMillis())
+            repositoryStateMutex.withLock {
+                val snapshot = systemDbHelper.runWriteTransaction { db ->
+                    pruneExpiredAndExcessLocked(db, System.currentTimeMillis())
+                    queryRecentFromDbLocked(db, RECENT_WINDOW_LIMIT)
+                }
+                _recentLogs.value = snapshot
+                true
             }
-            refreshRecentSnapshot()
-            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SQLiteException) {
@@ -48,53 +62,73 @@ class SystemLogRepository(
         }
     }
 
-    suspend fun insertLog(entry: PendingSystemLog): Boolean {
+    suspend fun insertLog(entry: PendingSystemLog): LogInsertOutcome {
         return try {
-            val shouldPrune = writesSincePrune.incrementAndGet() % PRUNE_BATCH_INTERVAL == 0L
-            val inserted = systemDbHelper.runWriteTransaction { db ->
-                val values = ContentValues().apply {
-                    put(MorvaxSystemDbHelper.COL_EVENT_UUID, entry.eventUuid)
-                    put(MorvaxSystemDbHelper.COL_TIMESTAMP_MS, entry.timestampMs)
-                    put(MorvaxSystemDbHelper.COL_CATEGORY, entry.category.name)
-                    put(MorvaxSystemDbHelper.COL_SEVERITY, entry.severity.name)
-                    put(MorvaxSystemDbHelper.COL_EVENT_SOURCE, entry.eventSource)
-                    put(MorvaxSystemDbHelper.COL_EVENT_CODE, entry.eventCode)
-                    put(MorvaxSystemDbHelper.COL_SHORT_DESCRIPTION, entry.shortDescription)
-                    if (entry.safeMetadataJson != null) {
-                        put(MorvaxSystemDbHelper.COL_SAFE_METADATA_JSON, entry.safeMetadataJson)
+            repositoryStateMutex.withLock {
+                if (entry.clearEpoch < activeClearEpoch) {
+                    return@withLock LogInsertOutcome.SKIPPED_SUPERSEDED_BY_CLEAR
+                }
+
+                val shouldPrune = writesSincePrune.incrementAndGet() % PRUNE_BATCH_INTERVAL == 0L
+                val txOutcome = systemDbHelper.runWriteTransaction { db ->
+                    val values = ContentValues().apply {
+                        put(MorvaxSystemDbHelper.COL_EVENT_UUID, entry.eventUuid)
+                        put(MorvaxSystemDbHelper.COL_TIMESTAMP_MS, entry.timestampMs)
+                        put(MorvaxSystemDbHelper.COL_CATEGORY, entry.category.name)
+                        put(MorvaxSystemDbHelper.COL_SEVERITY, entry.severity.name)
+                        put(MorvaxSystemDbHelper.COL_EVENT_SOURCE, entry.eventSource)
+                        put(MorvaxSystemDbHelper.COL_EVENT_CODE, entry.eventCode)
+                        put(MorvaxSystemDbHelper.COL_SHORT_DESCRIPTION, entry.shortDescription)
+                        if (entry.safeMetadataJson != null) {
+                            put(MorvaxSystemDbHelper.COL_SAFE_METADATA_JSON, entry.safeMetadataJson)
+                        } else {
+                            putNull(MorvaxSystemDbHelper.COL_SAFE_METADATA_JSON)
+                        }
+                    }
+                    val id = db.insertOrThrow(MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS, null, values)
+
+                    if (shouldPrune) {
+                        // Use actual prune execution wall-clock time, not queued entry.timestampMs.
+                        pruneExpiredAndExcessLocked(db, System.currentTimeMillis())
+                        InsertTxOutcome.PrunedSnapshot(queryRecentFromDbLocked(db, RECENT_WINDOW_LIMIT))
                     } else {
-                        putNull(MorvaxSystemDbHelper.COL_SAFE_METADATA_JSON)
+                        InsertTxOutcome.InsertedRow(
+                            SystemLogEntry(
+                                id = id,
+                                eventUuid = entry.eventUuid,
+                                timestampMs = entry.timestampMs,
+                                category = entry.category,
+                                severity = entry.severity,
+                                eventSource = entry.eventSource,
+                                eventCode = entry.eventCode,
+                                shortDescription = entry.shortDescription,
+                                safeMetadataJson = entry.safeMetadataJson
+                            )
+                        )
                     }
                 }
-                val id = db.insertOrThrow(MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS, null, values)
-                if (shouldPrune) {
-                    pruneExpiredAndExcessLocked(db, entry.timestampMs)
+
+                when (txOutcome) {
+                    is InsertTxOutcome.PrunedSnapshot -> {
+                        _recentLogs.value = txOutcome.entries
+                    }
+                    is InsertTxOutcome.InsertedRow -> {
+                        updateRecentWindow(txOutcome.entry)
+                    }
                 }
-                SystemLogEntry(
-                    id = id,
-                    eventUuid = entry.eventUuid,
-                    timestampMs = entry.timestampMs,
-                    category = entry.category,
-                    severity = entry.severity,
-                    eventSource = entry.eventSource,
-                    eventCode = entry.eventCode,
-                    shortDescription = entry.shortDescription,
-                    safeMetadataJson = entry.safeMetadataJson
-                )
+                LogInsertOutcome.INSERTED
             }
-            updateRecentWindow(inserted)
-            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SQLiteException) {
             _dbWriteFailureCount.incrementAndGet()
-            false
+            LogInsertOutcome.FAILED_DB
         } catch (_: IllegalStateException) {
             _dbWriteFailureCount.incrementAndGet()
-            false
+            LogInsertOutcome.FAILED_DB
         } catch (_: RuntimeException) {
             _dbWriteFailureCount.incrementAndGet()
-            false
+            LogInsertOutcome.FAILED_DB
         }
     }
 
@@ -151,13 +185,18 @@ class SystemLogRepository(
         }
     }
 
-    suspend fun clearAllLogs(): Boolean {
+    suspend fun clearAllLogs(targetClearEpoch: Long = activeClearEpoch): Boolean {
         return try {
-            systemDbHelper.runWriteTransaction { db ->
-                db.delete(MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS, null, null)
+            repositoryStateMutex.withLock {
+                systemDbHelper.runWriteTransaction { db ->
+                    db.delete(MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS, null, null)
+                }
+                if (targetClearEpoch > activeClearEpoch) {
+                    activeClearEpoch = targetClearEpoch
+                }
+                _recentLogs.value = emptyList()
+                true
             }
-            _recentLogs.value = emptyList()
-            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SQLiteException) {
@@ -172,8 +211,21 @@ class SystemLogRepository(
         }
     }
 
-    private suspend fun refreshRecentSnapshot() {
-        _recentLogs.value = queryLogs(limit = RECENT_WINDOW_LIMIT)
+    private fun queryRecentFromDbLocked(db: SQLiteDatabase, limit: Int): List<SystemLogEntry> {
+        val list = mutableListOf<SystemLogEntry>()
+        db.query(
+            MorvaxSystemDbHelper.TABLE_SYSTEM_LOGS,
+            null,
+            null,
+            null,
+            null,
+            null,
+            "${MorvaxSystemDbHelper.COL_TIMESTAMP_MS} DESC, ${MorvaxSystemDbHelper.COL_ID} DESC",
+            limit.toString()
+        ).use { cursor ->
+            readEntries(cursor, list)
+        }
+        return list
     }
 
     private fun updateRecentWindow(newEntry: SystemLogEntry) {
@@ -241,6 +293,11 @@ class SystemLogRepository(
                 )
             )
         }
+    }
+
+    private sealed interface InsertTxOutcome {
+        data class PrunedSnapshot(val entries: List<SystemLogEntry>) : InsertTxOutcome
+        data class InsertedRow(val entry: SystemLogEntry) : InsertTxOutcome
     }
 
     companion object {

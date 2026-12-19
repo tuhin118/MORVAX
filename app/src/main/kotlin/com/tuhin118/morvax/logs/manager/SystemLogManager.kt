@@ -33,12 +33,12 @@ class SystemLogManager(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val isActiveQueue = AtomicBoolean(true)
+    private val clearEpoch = AtomicLong(0L)
 
     private val droppedNormalCount = AtomicLong(0L)
     private val droppedCriticalCount = AtomicLong(0L)
     private val rejectedSanitizationCount = AtomicLong(0L)
 
-    // Normal events use DROP_OLDEST; evicted oldest events are explicitly counted.
     private val normalChannel = Channel<PendingSystemLog>(
         capacity = NORMAL_QUEUE_CAPACITY,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -47,9 +47,6 @@ class SystemLogManager(
         }
     )
 
-    // Critical events use SUSPEND capacity policy with non-blocking trySend() at producers.
-    // Existing queued critical items are preserved; new items exceeding capacity are rejected
-    // cleanly without blocking the caller thread and counted explicitly.
     private val criticalChannel = Channel<PendingSystemLog>(
         capacity = CRITICAL_QUEUE_CAPACITY,
         onBufferOverflow = BufferOverflow.SUSPEND
@@ -71,12 +68,14 @@ class SystemLogManager(
             return LogEnqueueResult.FAILED_INACTIVE
         }
 
+        val currentEpoch = clearEpoch.get()
         val sanitized = when (
             val res = sanitizer.sanitize(
                 eventCode = eventCode,
                 source = source,
                 metadata = metadata,
-                severityOverride = severityOverride
+                severityOverride = severityOverride,
+                clearEpoch = currentEpoch
             )
         ) {
             is LogSanitizeResult.Accepted -> res.entry
@@ -114,7 +113,8 @@ class SystemLogManager(
     }
 
     suspend fun clearAllLogs(): Boolean {
-        return repository.clearAllLogs()
+        val nextEpoch = clearEpoch.incrementAndGet()
+        return repository.clearAllLogs(targetClearEpoch = nextEpoch)
     }
 
     fun getStats(): SystemLogStats {
@@ -142,7 +142,12 @@ class SystemLogManager(
                     consecutiveCritical = 0
                 }
 
-                // Never re-log repository write errors recursively.
+                // Fast-skip buffered items superseded by an intervening clearAllLogs() call.
+                if (entry.clearEpoch < clearEpoch.get()) {
+                    continue
+                }
+
+                // Repository also enforces activeClearEpoch under repositoryStateMutex.
                 repository.insertLog(entry)
             }
         }
@@ -151,8 +156,6 @@ class SystemLogManager(
     private suspend fun dequeueNextFairly(
         consecutiveCritical: Int
     ): Pair<PendingSystemLog, Boolean>? {
-        // Bounded fairness: prioritize critical events up to MAX_CONSECUTIVE_CRITICAL,
-        // then allow one normal event so normal logs cannot starve indefinitely.
         if (consecutiveCritical < MAX_CONSECUTIVE_CRITICAL) {
             criticalChannel.tryReceive().getOrNull()?.let { return it to true }
             normalChannel.tryReceive().getOrNull()?.let { return it to false }
