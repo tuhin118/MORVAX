@@ -37,6 +37,12 @@ import com.tuhin118.morvax.intent.model.IntentAnalysisResult
 import com.tuhin118.morvax.intent.model.IntentBounds
 import com.tuhin118.morvax.intent.model.IntentEngineResult
 import com.tuhin118.morvax.intent.model.IntentType
+import com.tuhin118.morvax.logs.manager.SystemLogManager
+import com.tuhin118.morvax.logs.model.LogMetadataKey
+import com.tuhin118.morvax.logs.model.LogScalar
+import com.tuhin118.morvax.logs.model.SystemLogEventCode
+import com.tuhin118.morvax.logs.model.SystemLogSeverity
+import com.tuhin118.morvax.logs.model.SystemLogSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,7 +66,8 @@ class MorvaxWorkspaceViewModel(
     private val apiKeyVault: ApiKeyVault,
     private val aiProviderConfigRepository: AiProviderConfigRepository,
     private val aiProviderManager: AiProviderManager,
-    private val intentUnderstandingEngine: IntentUnderstandingEngine
+    private val intentUnderstandingEngine: IntentUnderstandingEngine,
+    private val systemLogManager: SystemLogManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -78,6 +85,9 @@ class MorvaxWorkspaceViewModel(
 
     private var activeOperationJob: Job? = null
     private var activeOperationToken: Long = 0L
+
+    private var lastLoggedVaultStatus: VaultKeyStatus? = null
+    private var lastDiagnosticLogAtMs: Long = 0L
 
     init {
         observeSources()
@@ -137,14 +147,28 @@ class MorvaxWorkspaceViewModel(
                 }
                 memoryRepository.loadAllConsented()
                 val keyStatus = apiKeyVault.getGeminiKeyStatus()
+                val diagSnapshot = deviceDiagnostics.capture()
 
                 if (isCurrentToken(token) && isActive) {
+                    lastLoggedVaultStatus = keyStatus
+                    systemLogManager.log(
+                        eventCode = SystemLogEventCode.LOCAL_STORES_READY,
+                        source = SystemLogSource.WORKSPACE_VIEW_MODEL,
+                        metadata = mapOf(
+                            LogMetadataKey.SDK_INT to LogScalar.IntVal(diagSnapshot.sdkInt),
+                            LogMetadataKey.RAM_FREE_MB to LogScalar.LongVal(diagSnapshot.availableRamMb),
+                            LogMetadataKey.RAM_TOTAL_MB to LogScalar.LongVal(diagSnapshot.totalRamMb),
+                            LogMetadataKey.VAULT_STATUS to LogScalar.Text(keyStatus.name),
+                            LogMetadataKey.ITEM_COUNT to LogScalar.IntVal(memoryRepository.memoryItems.value.size)
+                        )
+                    )
+
                     _uiState.update { state ->
                         state.copy(
                             activityState = MorvaxActivityState.IDLE,
                             isOperationActive = false,
                             statusDetail = "MORVAX Ready",
-                            diagnostics = deviceDiagnostics.capture(),
+                            diagnostics = diagSnapshot,
                             activeAiProvider = state.activeAiProvider.copy(keyStatus = keyStatus)
                         )
                     }
@@ -152,6 +176,10 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.LOCAL_STORES_INIT_FAILED,
+                    source = SystemLogSource.WORKSPACE_VIEW_MODEL
+                )
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
@@ -251,8 +279,15 @@ class MorvaxWorkspaceViewModel(
         val rawInput = _uiState.value.draftInput
         if (rawInput.isBlank()) return
 
-        // Validate original raw input length before trimming or persisting.
         if (rawInput.length > AiBounds.MAX_USER_INPUT_CHARS) {
+            systemLogManager.log(
+                eventCode = SystemLogEventCode.AI_REQUEST_FAILED,
+                source = SystemLogSource.WORKSPACE_VIEW_MODEL,
+                metadata = mapOf(
+                    LogMetadataKey.ERROR_TYPE to LogScalar.Text(AiErrorType.INVALID_REQUEST.name)
+                ),
+                severityOverride = SystemLogSeverity.WARN
+            )
             _uiState.update {
                 it.copy(
                     activityState = MorvaxActivityState.ERROR,
@@ -298,7 +333,6 @@ class MorvaxWorkspaceViewModel(
                 val connectionMode = connectivityMonitor.connectionMode.value
                 val connTag = connectionMode.name
 
-                // Persist USER message to SQLite.
                 conversationRepository.appendMessage(
                     threadId = threadId,
                     role = MessageRole.USER,
@@ -310,7 +344,6 @@ class MorvaxWorkspaceViewModel(
                 currentCoroutineContext().ensureActive()
                 if (!isCurrentToken(token)) return@launch
 
-                // Local Command Priority (/status and /diagnostics never hit AI API).
                 val localCommand = LocalCommandType.match(trimmedInput)
                 if (localCommand != null) {
                     val diagnosticReply = buildLocalDiagnosticsReply(connectionMode)
@@ -321,6 +354,8 @@ class MorvaxWorkspaceViewModel(
                         activityTag = MorvaxActivityState.SUCCESS.name,
                         connectionTag = connTag
                     )
+                    logDiagnosticsWithCooldown(localCommand, connectionMode)
+
                     if (isCurrentToken(token) && isActive) {
                         _uiState.update {
                             it.copy(
@@ -336,13 +371,22 @@ class MorvaxWorkspaceViewModel(
                     return@launch
                 }
 
-                // Block Cloud AI when OFFLINE or DEGRADED.
                 if (connectionMode != ConnectionMode.ONLINE) {
                     val offlineMsg = if (connectionMode == ConnectionMode.OFFLINE) {
                         "Device is offline. Cloud AI is unavailable; message saved locally. Local commands (/status, /diagnostics) remain available."
                     } else {
                         "Internet connection is unvalidated or degraded. Cloud AI cannot run reliably; message saved locally."
                     }
+                    systemLogManager.log(
+                        eventCode = SystemLogEventCode.AI_REQUEST_BLOCKED_OFFLINE,
+                        source = SystemLogSource.WORKSPACE_VIEW_MODEL,
+                        metadata = mapOf(
+                            LogMetadataKey.CONNECTION_MODE to LogScalar.Text(connectionMode.name),
+                            LogMetadataKey.PROVIDER_ID to LogScalar.Text(
+                                _uiState.value.activeAiProvider.providerId.name
+                            )
+                        )
+                    )
                     conversationRepository.appendMessage(
                         threadId = threadId,
                         role = MessageRole.SYSTEM_LOCAL,
@@ -367,7 +411,6 @@ class MorvaxWorkspaceViewModel(
                     return@launch
                 }
 
-                // Build bounded AI context from ConversationRepository (excludes SYSTEM_LOCAL).
                 val persistedContext = conversationRepository.getPersistedAiContext(threadId)
                 val priorHistory = if (persistedContext.lastOrNull()?.role == AiRole.USER) {
                     persistedContext.dropLast(1)
@@ -386,13 +429,13 @@ class MorvaxWorkspaceViewModel(
                     )
                 }
 
-                // Single-request IntentUnderstandingEngine call (no auto-retry).
+                val requestStartMs = System.currentTimeMillis()
                 val engineResult = intentUnderstandingEngine.analyze(
                     userInput = trimmedInput,
                     conversationHistory = priorHistory
                 )
+                val durationMs = (System.currentTimeMillis() - requestStartMs).coerceAtLeast(0L)
 
-                // Cancellation check BEFORE saving any AI output or updating state.
                 currentCoroutineContext().ensureActive()
                 if (!isCurrentToken(token) || !isActive) return@launch
 
@@ -402,16 +445,28 @@ class MorvaxWorkspaceViewModel(
                             token = token,
                             threadId = threadId,
                             connTag = connTag,
-                            analysis = engineResult.analysis
+                            analysis = engineResult.analysis,
+                            durationMs = durationMs
                         )
                     }
                     is IntentEngineResult.Failure -> {
-                        handleAiFailure(token = token, error = engineResult.error)
+                        handleAiFailure(
+                            token = token,
+                            error = engineResult.error,
+                            durationMs = durationMs
+                        )
                     }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.UNEXPECTED_OPERATION_ERROR,
+                    source = SystemLogSource.WORKSPACE_VIEW_MODEL,
+                    metadata = mapOf(
+                        LogMetadataKey.CONFIG_FIELD to LogScalar.Text("submit_input")
+                    )
+                )
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
@@ -448,7 +503,8 @@ class MorvaxWorkspaceViewModel(
         token: Long,
         threadId: Long,
         connTag: String,
-        analysis: IntentAnalysisResult
+        analysis: IntentAnalysisResult,
+        durationMs: Long
     ): Boolean {
         currentCoroutineContext().ensureActive()
         if (!isCurrentToken(token)) return false
@@ -466,7 +522,6 @@ class MorvaxWorkspaceViewModel(
 
         when {
             analysis.intentType == IntentType.ACTION_REQUEST -> {
-                // Phase 2 NEVER executes system actions or claims action success.
                 val actionNotice = buildString {
                     if (analysis.requiresClarification) {
                         val prompt = analysis.clarificationPrompt
@@ -485,6 +540,18 @@ class MorvaxWorkspaceViewModel(
                     content = actionNotice,
                     activityTag = analysis.intentType.name,
                     connectionTag = connTag
+                )
+
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.AI_ACTION_INTENT_GUARDED,
+                    source = SystemLogSource.INTENT_ENGINE,
+                    metadata = mapOf(
+                        LogMetadataKey.PROVIDER_ID to LogScalar.Text(analysis.providerId.name),
+                        LogMetadataKey.MODEL_ID to LogScalar.Text(analysis.modelId),
+                        LogMetadataKey.INTENT_TYPE to LogScalar.Text(analysis.intentType.name),
+                        LogMetadataKey.REQUIRES_CLARIFICATION to LogScalar.BoolVal(analysis.requiresClarification),
+                        LogMetadataKey.DURATION_MS to LogScalar.LongVal(durationMs)
+                    )
                 )
 
                 if (!isCurrentToken(token)) return false
@@ -516,7 +583,6 @@ class MorvaxWorkspaceViewModel(
             }
 
             analysis.requiresClarification || analysis.intentType == IntentType.UNKNOWN -> {
-                // Do NOT save an empty assistantReply as ASSISTANT_AI when clarification is needed.
                 val prompt = analysis.clarificationPrompt ?: IntentBounds.DEFAULT_CLARIFICATION_PROMPT
                 val localClarificationCardText = buildString {
                     appendLine("Clarification Required (${analysis.intentType.name}):")
@@ -528,6 +594,18 @@ class MorvaxWorkspaceViewModel(
                     content = localClarificationCardText,
                     activityTag = analysis.intentType.name,
                     connectionTag = connTag
+                )
+
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.AI_REQUEST_SUCCEEDED,
+                    source = SystemLogSource.INTENT_ENGINE,
+                    metadata = mapOf(
+                        LogMetadataKey.PROVIDER_ID to LogScalar.Text(analysis.providerId.name),
+                        LogMetadataKey.MODEL_ID to LogScalar.Text(analysis.modelId),
+                        LogMetadataKey.INTENT_TYPE to LogScalar.Text(analysis.intentType.name),
+                        LogMetadataKey.REQUIRES_CLARIFICATION to LogScalar.BoolVal(true),
+                        LogMetadataKey.DURATION_MS to LogScalar.LongVal(durationMs)
+                    )
                 )
 
                 if (!isCurrentToken(token)) return false
@@ -547,7 +625,6 @@ class MorvaxWorkspaceViewModel(
             }
 
             else -> {
-                // QUESTION, INFORMATION_REQUEST, or CONVERSATION with non-empty assistantReply.
                 val replyText = analysis.assistantReply?.trim()
                 if (replyText.isNullOrEmpty()) {
                     handleAiFailure(
@@ -556,7 +633,8 @@ class MorvaxWorkspaceViewModel(
                             type = AiErrorType.INVALID_RESPONSE,
                             httpStatusCode = 200,
                             userMessage = "AI returned an empty assistant reply; nothing was saved."
-                        )
+                        ),
+                        durationMs = durationMs
                     )
                     return false
                 }
@@ -566,6 +644,18 @@ class MorvaxWorkspaceViewModel(
                     content = replyText,
                     activityTag = analysis.intentType.name,
                     connectionTag = connTag
+                )
+
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.AI_REQUEST_SUCCEEDED,
+                    source = SystemLogSource.AI_PROVIDER_MANAGER,
+                    metadata = mapOf(
+                        LogMetadataKey.PROVIDER_ID to LogScalar.Text(analysis.providerId.name),
+                        LogMetadataKey.MODEL_ID to LogScalar.Text(analysis.modelId),
+                        LogMetadataKey.INTENT_TYPE to LogScalar.Text(analysis.intentType.name),
+                        LogMetadataKey.REQUIRES_CLARIFICATION to LogScalar.BoolVal(false),
+                        LogMetadataKey.DURATION_MS to LogScalar.LongVal(durationMs)
+                    )
                 )
 
                 if (!isCurrentToken(token)) return false
@@ -586,8 +676,26 @@ class MorvaxWorkspaceViewModel(
         }
     }
 
-    private suspend fun handleAiFailure(token: Long, error: AiError) {
+    private suspend fun handleAiFailure(
+        token: Long,
+        error: AiError,
+        durationMs: Long
+    ) {
         if (!isCurrentToken(token)) return
+
+        val providerState = _uiState.value.activeAiProvider
+        val errMetadata = buildMap {
+            put(LogMetadataKey.PROVIDER_ID, LogScalar.Text(providerState.providerId.name))
+            put(LogMetadataKey.MODEL_ID, LogScalar.Text(providerState.modelId))
+            put(LogMetadataKey.ERROR_TYPE, LogScalar.Text(error.type.name))
+            error.httpStatusCode?.let { put(LogMetadataKey.HTTP_STATUS, LogScalar.IntVal(it)) }
+            put(LogMetadataKey.DURATION_MS, LogScalar.LongVal(durationMs))
+        }
+        systemLogManager.log(
+            eventCode = SystemLogEventCode.AI_REQUEST_FAILED,
+            source = SystemLogSource.AI_PROVIDER_MANAGER,
+            metadata = errMetadata
+        )
 
         val shouldRefreshKeyStatus = error.type in setOf(
             AiErrorType.MISSING_API_KEY,
@@ -599,9 +707,9 @@ class MorvaxWorkspaceViewModel(
             AiErrorType.VAULT_TEMPORARY_UNAVAILABLE
         )
         val refreshedKeyStatus = if (shouldRefreshKeyStatus) {
-            apiKeyVault.getGeminiKeyStatus()
+            apiKeyVault.getGeminiKeyStatus().also { logVaultStatusIfChanged(it) }
         } else {
-            _uiState.value.activeAiProvider.keyStatus
+            providerState.keyStatus
         }
 
         if (!isCurrentToken(token)) return
@@ -639,6 +747,51 @@ class MorvaxWorkspaceViewModel(
         }
     }
 
+    private fun logDiagnosticsWithCooldown(
+        commandType: LocalCommandType,
+        mode: ConnectionMode
+    ) {
+        val now = System.currentTimeMillis()
+        if (now - lastDiagnosticLogAtMs < DIAGNOSTIC_LOG_COOLDOWN_MS) {
+            return
+        }
+        lastDiagnosticLogAtMs = now
+        val diag = _uiState.value.diagnostics
+        systemLogManager.log(
+            eventCode = SystemLogEventCode.LOCAL_DIAGNOSTICS_EXECUTED,
+            source = SystemLogSource.DEVICE_DIAGNOSTICS,
+            metadata = mapOf(
+                LogMetadataKey.COMMAND_TYPE to LogScalar.Text(commandType.name),
+                LogMetadataKey.CONNECTION_MODE to LogScalar.Text(mode.name),
+                LogMetadataKey.RAM_FREE_MB to LogScalar.LongVal(diag.availableRamMb)
+            )
+        )
+    }
+
+    private fun logVaultStatusIfChanged(newStatus: VaultKeyStatus) {
+        if (lastLoggedVaultStatus == newStatus) return
+        lastLoggedVaultStatus = newStatus
+
+        val severity = when (newStatus) {
+            VaultKeyStatus.PRESENT,
+            VaultKeyStatus.MISSING -> SystemLogSeverity.INFO
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE -> SystemLogSeverity.WARN
+            VaultKeyStatus.CORRUPTED,
+            VaultKeyStatus.UNRECOVERABLE,
+            VaultKeyStatus.STORAGE_UNCERTAIN -> SystemLogSeverity.ERROR
+        }
+
+        systemLogManager.log(
+            eventCode = SystemLogEventCode.VAULT_STATUS_CHANGED,
+            source = SystemLogSource.API_KEY_VAULT,
+            metadata = mapOf(
+                LogMetadataKey.PROVIDER_ID to LogScalar.Text(_uiState.value.activeAiProvider.providerId.name),
+                LogMetadataKey.VAULT_STATUS to LogScalar.Text(newStatus.name)
+            ),
+            severityOverride = severity
+        )
+    }
+
     private fun handleSaveApiKey(rawApiKey: String) {
         if (_uiState.value.activeAiProvider.isKeyOperationInProgress) return
 
@@ -654,9 +807,20 @@ class MorvaxWorkspaceViewModel(
             try {
                 val saveResult = apiKeyVault.saveGeminiApiKey(rawApiKey)
                 val latestStatus = apiKeyVault.getGeminiKeyStatus()
+                lastLoggedVaultStatus = latestStatus
 
                 when (saveResult) {
                     VaultSaveResult.Success -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.API_KEY_SAVED,
+                            source = SystemLogSource.API_KEY_VAULT,
+                            metadata = mapOf(
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
+                                    _uiState.value.activeAiProvider.providerId.name
+                                ),
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -682,7 +846,17 @@ class MorvaxWorkspaceViewModel(
                         }
                     }
                     is VaultSaveResult.Failure -> {
-                        // Do NOT increment apiKeySaveSuccessCounter so UI keeps input intact.
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.API_KEY_SAVE_FAILED,
+                            source = SystemLogSource.API_KEY_VAULT,
+                            metadata = mapOf(
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
+                                    _uiState.value.activeAiProvider.providerId.name
+                                ),
+                                LogMetadataKey.VAULT_ERROR to LogScalar.Text(saveResult.error.name),
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -706,6 +880,13 @@ class MorvaxWorkspaceViewModel(
                 } catch (_: Exception) {
                     _uiState.value.activeAiProvider.keyStatus
                 }
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.API_KEY_SAVE_FAILED,
+                    source = SystemLogSource.API_KEY_VAULT,
+                    metadata = mapOf(
+                        LogMetadataKey.VAULT_STATUS to LogScalar.Text(fallbackStatus.name)
+                    )
+                )
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -735,9 +916,20 @@ class MorvaxWorkspaceViewModel(
             try {
                 val clearResult = apiKeyVault.clearGeminiApiKey()
                 val latestStatus = apiKeyVault.getGeminiKeyStatus()
+                lastLoggedVaultStatus = latestStatus
 
                 when (clearResult) {
                     VaultClearResult.Success -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.API_KEY_CLEARED,
+                            source = SystemLogSource.API_KEY_VAULT,
+                            metadata = mapOf(
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
+                                    _uiState.value.activeAiProvider.providerId.name
+                                ),
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -751,6 +943,16 @@ class MorvaxWorkspaceViewModel(
                         }
                     }
                     is VaultClearResult.Failure -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.API_KEY_CLEAR_FAILED,
+                            source = SystemLogSource.API_KEY_VAULT,
+                            metadata = mapOf(
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
+                                    _uiState.value.activeAiProvider.providerId.name
+                                ),
+                                LogMetadataKey.VAULT_ERROR to LogScalar.Text(clearResult.error.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -767,6 +969,10 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.API_KEY_CLEAR_FAILED,
+                    source = SystemLogSource.API_KEY_VAULT
+                )
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -795,6 +1001,15 @@ class MorvaxWorkspaceViewModel(
             try {
                 when (val result = aiProviderConfigRepository.setModelId(modelId)) {
                     ConfigUpdateResult.Success -> {
+                        val updatedModel = aiProviderConfigRepository.config.value.modelId
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("model_id"),
+                                LogMetadataKey.MODEL_ID to LogScalar.Text(updatedModel)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -807,6 +1022,14 @@ class MorvaxWorkspaceViewModel(
                         }
                     }
                     is ConfigUpdateResult.Failure -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATE_FAILED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("model_id"),
+                                LogMetadataKey.ERROR_TYPE to LogScalar.Text(result.errorType.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -821,6 +1044,11 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.AI_CONFIG_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("model_id"))
+                )
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -850,6 +1078,13 @@ class MorvaxWorkspaceViewModel(
                 when (val result = aiProviderConfigRepository.setTimeouts(connectTimeoutMs, readTimeoutMs)) {
                     ConfigUpdateResult.Success -> {
                         val updated = aiProviderConfigRepository.config.value
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("timeouts")
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -861,6 +1096,14 @@ class MorvaxWorkspaceViewModel(
                         }
                     }
                     is ConfigUpdateResult.Failure -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATE_FAILED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("timeouts"),
+                                LogMetadataKey.ERROR_TYPE to LogScalar.Text(result.errorType.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -875,6 +1118,11 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.AI_CONFIG_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("timeouts"))
+                )
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -904,6 +1152,13 @@ class MorvaxWorkspaceViewModel(
                 when (val result = aiProviderConfigRepository.setMaxOutputTokens(maxOutputTokens)) {
                     ConfigUpdateResult.Success -> {
                         val updated = aiProviderConfigRepository.config.value
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("max_output_tokens")
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -915,6 +1170,14 @@ class MorvaxWorkspaceViewModel(
                         }
                     }
                     is ConfigUpdateResult.Failure -> {
+                        systemLogManager.log(
+                            eventCode = SystemLogEventCode.AI_CONFIG_UPDATE_FAILED,
+                            source = SystemLogSource.AI_CONFIG_REPO,
+                            metadata = mapOf(
+                                LogMetadataKey.CONFIG_FIELD to LogScalar.Text("max_output_tokens"),
+                                LogMetadataKey.ERROR_TYPE to LogScalar.Text(result.errorType.name)
+                            )
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
@@ -929,6 +1192,11 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.AI_CONFIG_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("max_output_tokens"))
+                )
                 _uiState.update { state ->
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
@@ -952,6 +1220,8 @@ class MorvaxWorkspaceViewModel(
             } catch (_: Exception) {
                 VaultKeyStatus.TEMPORARY_UNAVAILABLE
             }
+            // Deduplicated: logs ONLY when VaultKeyStatus actually changes.
+            logVaultStatusIfChanged(keyStatus)
             _uiState.update { state ->
                 state.copy(
                     diagnostics = deviceDiagnostics.capture(),
@@ -991,6 +1261,11 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.CONVERSATION_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("delete_message"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1028,6 +1303,11 @@ class MorvaxWorkspaceViewModel(
                 val newThreadId = conversationRepository.clearThread(currentThread)
                 preferencesRepository.setActiveThreadId(newThreadId)
 
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.CONVERSATION_CLEARED,
+                    source = SystemLogSource.CONVERSATION_REPO
+                )
+
                 if (isCurrentToken(token) && isActive) {
                     _uiState.update {
                         it.copy(
@@ -1045,6 +1325,11 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.CONVERSATION_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("clear_thread"))
+                )
                 if (isCurrentToken(token)) {
                     _uiState.update {
                         it.copy(
@@ -1067,9 +1352,19 @@ class MorvaxWorkspaceViewModel(
         viewModelScope.launch {
             try {
                 preferencesRepository.setPerformanceProfile(profile)
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.PREFERENCES_UPDATED,
+                    source = SystemLogSource.PREFERENCES_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("performance_profile"))
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.PREFERENCES_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("performance_profile"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1085,9 +1380,19 @@ class MorvaxWorkspaceViewModel(
         viewModelScope.launch {
             try {
                 preferencesRepository.setReducedMotion(setting)
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.PREFERENCES_UPDATED,
+                    source = SystemLogSource.PREFERENCES_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("reduced_motion"))
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.PREFERENCES_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("reduced_motion"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1114,10 +1419,23 @@ class MorvaxWorkspaceViewModel(
                     content = event.content,
                     userConsented = true
                 )
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.MEMORY_CONSENT_UPDATED,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(
+                        LogMetadataKey.CONFIG_FIELD to LogScalar.Text("create"),
+                        LogMetadataKey.ITEM_COUNT to LogScalar.IntVal(memoryRepository.memoryItems.value.size)
+                    )
+                )
                 _uiState.update { it.copy(transientNotice = "Memory saved with user consent.") }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("create_memory"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1145,10 +1463,20 @@ class MorvaxWorkspaceViewModel(
                     content = event.content,
                     userConsented = true
                 )
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.MEMORY_CONSENT_UPDATED,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("update"))
+                )
                 _uiState.update { it.copy(transientNotice = "Memory updated.") }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("update_memory"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1170,10 +1498,23 @@ class MorvaxWorkspaceViewModel(
         viewModelScope.launch {
             try {
                 memoryRepository.deleteMemory(memoryId)
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.MEMORY_CONSENT_UPDATED,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(
+                        LogMetadataKey.CONFIG_FIELD to LogScalar.Text("delete"),
+                        LogMetadataKey.ITEM_COUNT to LogScalar.IntVal(memoryRepository.memoryItems.value.size)
+                    )
+                )
                 _uiState.update { it.copy(transientNotice = "Memory deleted.") }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("delete_memory"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1195,10 +1536,23 @@ class MorvaxWorkspaceViewModel(
         viewModelScope.launch {
             try {
                 memoryRepository.clearAllMemory()
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.MEMORY_CONSENT_UPDATED,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(
+                        LogMetadataKey.CONFIG_FIELD to LogScalar.Text("clear_all"),
+                        LogMetadataKey.ITEM_COUNT to LogScalar.IntVal(0)
+                    )
+                )
                 _uiState.update { it.copy(transientNotice = "All consented memory cleared.") }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
+                systemLogManager.log(
+                    eventCode = SystemLogEventCode.INTERNAL_STORAGE_ERROR,
+                    source = SystemLogSource.MEMORY_REPO,
+                    metadata = mapOf(LogMetadataKey.CONFIG_FIELD to LogScalar.Text("clear_all_memory"))
+                )
                 _uiState.update {
                     it.copy(
                         activityState = MorvaxActivityState.ERROR,
@@ -1236,5 +1590,9 @@ class MorvaxWorkspaceViewModel(
         activeOperationJob?.cancel()
         activeOperationJob = null
         super.onCleared()
+    }
+
+    companion object {
+        private const val DIAGNOSTIC_LOG_COOLDOWN_MS = 30_000L
     }
 }

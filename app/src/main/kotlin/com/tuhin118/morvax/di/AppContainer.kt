@@ -16,11 +16,35 @@ import com.tuhin118.morvax.data.repository.MemoryRepository
 import com.tuhin118.morvax.data.repository.PreferencesRepository
 import com.tuhin118.morvax.intent.engine.IntentUnderstandingEngine
 import com.tuhin118.morvax.intent.validator.IntentResponseValidator
+import com.tuhin118.morvax.logs.local.MorvaxSystemDbHelper
+import com.tuhin118.morvax.logs.manager.SystemLogManager
+import com.tuhin118.morvax.logs.repository.SystemLogRepository
+import com.tuhin118.morvax.logs.sanitizer.SystemLogSanitizer
 import com.tuhin118.morvax.ui.workspace.MorvaxWorkspaceViewModel
 
 class AppContainer(context: Context) {
 
     private val appContext: Context = context.applicationContext
+
+    // Phase A System Logs Foundation (Separate DB from morvax_local.db)
+    val systemDbHelper: MorvaxSystemDbHelper by lazy {
+        MorvaxSystemDbHelper(appContext)
+    }
+
+    val systemLogSanitizer: SystemLogSanitizer by lazy {
+        SystemLogSanitizer()
+    }
+
+    val systemLogRepository: SystemLogRepository by lazy {
+        SystemLogRepository(systemDbHelper)
+    }
+
+    val systemLogManager: SystemLogManager by lazy {
+        SystemLogManager(
+            sanitizer = systemLogSanitizer,
+            repository = systemLogRepository
+        )
+    }
 
     // Phase 1 Core Data & System Singletons
     val dbHelper: MorvaxDbHelper by lazy {
@@ -40,7 +64,7 @@ class AppContainer(context: Context) {
     }
 
     val connectivityMonitor: ConnectivityMonitor by lazy {
-        ConnectivityMonitor(appContext)
+        ConnectivityMonitor(appContext, systemLogManager)
     }
 
     val deviceDiagnostics: DeviceDiagnostics by lazy {
@@ -98,7 +122,8 @@ class AppContainer(context: Context) {
                         apiKeyVault = apiKeyVault,
                         aiProviderConfigRepository = aiProviderConfigRepository,
                         aiProviderManager = aiProviderManager,
-                        intentUnderstandingEngine = intentUnderstandingEngine
+                        intentUnderstandingEngine = intentUnderstandingEngine,
+                        systemLogManager = systemLogManager
                     ) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
