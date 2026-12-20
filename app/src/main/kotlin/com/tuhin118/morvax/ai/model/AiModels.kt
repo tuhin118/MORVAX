@@ -153,7 +153,8 @@ data class AiError(
     val type: AiErrorType,
     val httpStatusCode: Int? = null,
     val userMessage: String,
-    val fallbackSummary: FallbackExecutionSummary? = null
+    val fallbackSummary: FallbackExecutionSummary? = null,
+    val networkRequestDispatched: Boolean = true
 )
 
 sealed interface AiResult {
