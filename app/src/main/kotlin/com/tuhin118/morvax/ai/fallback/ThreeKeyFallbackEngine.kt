@@ -93,7 +93,8 @@ class ThreeKeyFallbackEngine(
                 AiError(
                     type = AiErrorType.PROVIDER_NOT_IMPLEMENTED,
                     userMessage = "Invalid AI provider identifier.",
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
 
@@ -112,13 +113,15 @@ class ThreeKeyFallbackEngine(
                 providerId = providerId,
                 displayName = displayName,
                 reqSeq = reqSeq,
+                connMode = connectivityMonitor.connectionMode.value,
                 outcome = ProviderRequestOutcome.NOT_IMPLEMENTED
             )
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.PROVIDER_NOT_IMPLEMENTED,
                     userMessage = msg,
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -135,13 +138,15 @@ class ThreeKeyFallbackEngine(
                 providerId = providerId,
                 displayName = displayName,
                 reqSeq = reqSeq,
+                connMode = connMode,
                 outcome = ProviderRequestOutcome.OFFLINE_OR_DEGRADED
             )
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.OFFLINE_OR_DEGRADED,
                     userMessage = msg,
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -151,7 +156,8 @@ class ThreeKeyFallbackEngine(
                 AiError(
                     type = AiErrorType.INVALID_MODEL_FORMAT,
                     userMessage = "Configured model ID format is invalid.",
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -162,7 +168,8 @@ class ThreeKeyFallbackEngine(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
                     userMessage = "A non-empty user message is required.",
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -171,7 +178,8 @@ class ThreeKeyFallbackEngine(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
                     userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit.",
-                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null)
+                    fallbackSummary = buildSummary(reqSeq, reqId, 0, 0, null),
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -188,6 +196,7 @@ class ThreeKeyFallbackEngine(
             slotsInspected += 1
             val now = System.currentTimeMillis()
 
+            // Each slot is decrypted at most ONCE per request inside this loop.
             when (val vaultResult = apiKeyVault.retrieveProviderKey(providerId, slot)) {
                 VaultRetrieveResult.Missing -> {
                     slotUpdates[slot] = KeySlotStatusSnapshot(
@@ -198,14 +207,12 @@ class ThreeKeyFallbackEngine(
                         lastUpdatedSeq = reqSeq,
                         lastUpdatedMs = now
                     )
-                    // Missing slots are NOT counted as HTTP network attempts.
                     continue
                 }
 
                 is VaultRetrieveResult.Failure -> {
                     when (vaultResult.error) {
                         VaultError.VAULT_KEY_UNRECOVERABLE -> {
-                            // Master Key failure affects all slots; abort entire vault operation immediately.
                             slotUpdates[slot] = KeySlotStatusSnapshot(
                                 slot = slot,
                                 vaultStatus = VaultKeyStatus.UNRECOVERABLE,
@@ -219,6 +226,7 @@ class ThreeKeyFallbackEngine(
                                 providerId = providerId,
                                 displayName = displayName,
                                 reqSeq = reqSeq,
+                                connMode = connMode,
                                 slotUpdates = slotUpdates,
                                 usedSlot = null,
                                 requestOutcome = ProviderRequestOutcome.VAULT_MASTER_KEY_UNRECOVERABLE
@@ -227,7 +235,8 @@ class ThreeKeyFallbackEngine(
                                 AiError(
                                     type = AiErrorType.VAULT_KEY_UNRECOVERABLE,
                                     userMessage = vaultResult.userMessage,
-                                    fallbackSummary = summary
+                                    fallbackSummary = summary,
+                                    networkRequestDispatched = false
                                 )
                             )
                         }
@@ -237,7 +246,6 @@ class ThreeKeyFallbackEngine(
                         VaultError.STORAGE_COMMIT_FAILED,
                         VaultError.CRYPTO_OPERATION_FAILED,
                         VaultError.INVALID_INPUT -> {
-                            // Temporary/uncertain Keystore error: preserve all keys and stop safely.
                             slotUpdates[slot] = KeySlotStatusSnapshot(
                                 slot = slot,
                                 vaultStatus = VaultKeyStatus.TEMPORARY_UNAVAILABLE,
@@ -251,6 +259,7 @@ class ThreeKeyFallbackEngine(
                                 providerId = providerId,
                                 displayName = displayName,
                                 reqSeq = reqSeq,
+                                connMode = connMode,
                                 slotUpdates = slotUpdates,
                                 usedSlot = null,
                                 requestOutcome = ProviderRequestOutcome.VAULT_TEMPORARY_UNAVAILABLE
@@ -259,13 +268,15 @@ class ThreeKeyFallbackEngine(
                                 AiError(
                                     type = AiErrorType.VAULT_TEMPORARY_UNAVAILABLE,
                                     userMessage = vaultResult.userMessage,
-                                    fallbackSummary = summary
+                                    fallbackSummary = summary,
+                                    networkRequestDispatched = false
                                 )
                             )
                         }
 
                         VaultError.VAULT_KEY_CORRUPTED -> {
-                            // Individual slot corruption: preserve original entry untouched and fall back.
+                            // Individual slot corruption: mark CORRUPTED, never decrypt again in this request,
+                            // preserve encrypted payload untouched, and fall back to next slot.
                             slotUpdates[slot] = KeySlotStatusSnapshot(
                                 slot = slot,
                                 vaultStatus = VaultKeyStatus.CORRUPTED,
@@ -276,7 +287,8 @@ class ThreeKeyFallbackEngine(
                             )
                             lastError = AiError(
                                 type = AiErrorType.VAULT_KEY_CORRUPTED,
-                                userMessage = vaultResult.userMessage
+                                userMessage = vaultResult.userMessage,
+                                networkRequestDispatched = false
                             )
                             if (index < orderedSlots.lastIndex) {
                                 logFallbackTransition(
@@ -293,7 +305,6 @@ class ThreeKeyFallbackEngine(
 
                 is VaultRetrieveResult.Success -> {
                     currentCoroutineContext().ensureActive()
-                    networkAttempts += 1
 
                     val callResult = adapter.generate(
                         request = request,
@@ -303,6 +314,8 @@ class ThreeKeyFallbackEngine(
 
                     when (callResult) {
                         is AiResult.Success -> {
+                            // Correction 3: Increment networkAttempts ONLY for actual dispatched HTTP requests.
+                            networkAttempts += 1
                             slotUpdates[slot] = KeySlotStatusSnapshot(
                                 slot = slot,
                                 vaultStatus = VaultKeyStatus.PRESENT,
@@ -322,6 +335,7 @@ class ThreeKeyFallbackEngine(
                                 providerId = providerId,
                                 displayName = displayName,
                                 reqSeq = reqSeq,
+                                connMode = connMode,
                                 slotUpdates = slotUpdates,
                                 usedSlot = slot,
                                 requestOutcome = ProviderRequestOutcome.SUCCESS
@@ -336,6 +350,10 @@ class ThreeKeyFallbackEngine(
 
                         is AiResult.Failure -> {
                             val err = callResult.error
+                            if (err.networkRequestDispatched) {
+                                networkAttempts += 1
+                            }
+
                             val decision = classifyFallbackDecision(err.type)
                             slotUpdates[slot] = KeySlotStatusSnapshot(
                                 slot = slot,
@@ -353,14 +371,15 @@ class ThreeKeyFallbackEngine(
                                     reqId = reqId,
                                     slotsInspected = slotsInspected,
                                     networkAttempts = networkAttempts,
-                                    usedSlot = slot
+                                    usedSlot = if (err.networkRequestDispatched) slot else null
                                 )
                                 commitRequestSnapshot(
                                     providerId = providerId,
                                     displayName = displayName,
                                     reqSeq = reqSeq,
+                                    connMode = connMode,
                                     slotUpdates = slotUpdates,
-                                    usedSlot = slot,
+                                    usedSlot = if (err.networkRequestDispatched) slot else null,
                                     requestOutcome = ProviderRequestOutcome.NON_FALLBACK_ERROR
                                 )
                                 return AiResult.Failure(err.copy(fallbackSummary = summary))
@@ -381,7 +400,6 @@ class ThreeKeyFallbackEngine(
             }
         }
 
-        // Loop exhausted without success across all 3 slots.
         val summary = buildSummary(
             reqSeq = reqSeq,
             reqId = reqId,
@@ -392,6 +410,7 @@ class ThreeKeyFallbackEngine(
 
         if (networkAttempts == 0) {
             val allMissing = slotUpdates.values.all { it.lastOutcome == KeySlotOutcome.MISSING }
+            val anyCorrupted = slotUpdates.values.any { it.lastOutcome == KeySlotOutcome.VAULT_CORRUPTED }
             val outcome = if (allMissing) {
                 ProviderRequestOutcome.MISSING_ALL_KEYS
             } else {
@@ -401,26 +420,41 @@ class ThreeKeyFallbackEngine(
                 providerId = providerId,
                 displayName = displayName,
                 reqSeq = reqSeq,
+                connMode = connMode,
                 slotUpdates = slotUpdates,
                 usedSlot = null,
                 requestOutcome = outcome
             )
-            return if (allMissing) {
-                AiResult.Failure(
-                    AiError(
-                        type = AiErrorType.MISSING_API_KEY,
-                        userMessage = "No API key configured for $displayName across Primary, Backup 1, or Backup 2 slots.",
-                        fallbackSummary = summary
+            return when {
+                allMissing -> {
+                    AiResult.Failure(
+                        AiError(
+                            type = AiErrorType.MISSING_API_KEY,
+                            userMessage = "No API key configured for $displayName across Primary, Backup 1, or Backup 2 slots.",
+                            fallbackSummary = summary,
+                            networkRequestDispatched = false
+                        )
                     )
-                )
-            } else {
-                AiResult.Failure(
-                    AiError(
-                        type = AiErrorType.VAULT_KEY_CORRUPTED,
-                        userMessage = "All configured API key slots for $displayName are corrupted; clear and re-save them in Settings.",
-                        fallbackSummary = summary
+                }
+                anyCorrupted && lastError?.type == AiErrorType.VAULT_KEY_CORRUPTED -> {
+                    AiResult.Failure(
+                        AiError(
+                            type = AiErrorType.VAULT_KEY_CORRUPTED,
+                            userMessage = "All configured API key slots for $displayName are corrupted; clear and re-save them in Settings.",
+                            fallbackSummary = summary,
+                            networkRequestDispatched = false
+                        )
                     )
-                )
+                }
+                else -> {
+                    AiResult.Failure(
+                        (lastError ?: AiError(
+                            type = AiErrorType.INVALID_REQUEST,
+                            userMessage = "Request failed local validation before reaching $displayName.",
+                            networkRequestDispatched = false
+                        )).copy(fallbackSummary = summary)
+                    )
+                }
             }
         }
 
@@ -440,6 +474,7 @@ class ThreeKeyFallbackEngine(
             providerId = providerId,
             displayName = displayName,
             reqSeq = reqSeq,
+            connMode = connMode,
             slotUpdates = slotUpdates,
             usedSlot = null,
             requestOutcome = ProviderRequestOutcome.ALL_KEYS_EXHAUSTED_OR_FAILED
@@ -465,7 +500,6 @@ class ThreeKeyFallbackEngine(
             AiErrorType.INVALID_API_KEY -> FallbackDecision(KeySlotOutcome.INVALID_KEY_400, true)
             AiErrorType.API_KEY_RESTRICTED -> FallbackDecision(KeySlotOutcome.RESTRICTED_403, true)
             AiErrorType.PROJECT_PERMISSION_DENIED -> FallbackDecision(KeySlotOutcome.PROJECT_PERMISSION_403, true)
-            // General or ambiguous 403 Permission Denied: STOP without declaring key invalid.
             AiErrorType.PERMISSION_DENIED -> FallbackDecision(KeySlotOutcome.PERMISSION_DENIED_403, false)
             else -> FallbackDecision(KeySlotOutcome.NON_FALLBACK_ERROR, false)
         }
@@ -498,36 +532,48 @@ class ThreeKeyFallbackEngine(
         providerId: String,
         displayName: String,
         reqSeq: Long,
+        connMode: ConnectionMode,
         outcome: ProviderRequestOutcome
     ) {
         commitRequestSnapshot(
             providerId = providerId,
             displayName = displayName,
             reqSeq = reqSeq,
+            connMode = connMode,
             slotUpdates = emptyMap(),
             usedSlot = null,
             requestOutcome = outcome
         )
     }
 
+    /**
+     * Correction 2: Never invokes `apiKeyVault.getAllProviderKeyStatuses()` (no second decryption pass).
+     * Reuses vault statuses discovered during this request (`slotUpdates`) and preserves prior
+     * vault status for any slot not inspected by this request.
+     */
     private suspend fun commitRequestSnapshot(
         providerId: String,
         displayName: String,
         reqSeq: Long,
+        connMode: ConnectionMode,
         slotUpdates: Map<ApiKeySlot, KeySlotStatusSnapshot>,
         usedSlot: ApiKeySlot?,
         requestOutcome: ProviderRequestOutcome
     ) {
-        val vaultStatuses = apiKeyVault.getAllProviderKeyStatuses(providerId)
-        val connMode = connectivityMonitor.connectionMode.value
-        val availability = providerRegistry.evaluateAvailability(providerId, vaultStatuses, connMode)
         val now = System.currentTimeMillis()
 
         snapshotMutex.withLock {
             val current = _providerStatuses.value[providerId]
-            val primary = mergeSlotUpdate(current?.primaryStatus, ApiKeySlot.PRIMARY, slotUpdates[ApiKeySlot.PRIMARY], vaultStatuses[ApiKeySlot.PRIMARY], now)
-            val backup1 = mergeSlotUpdate(current?.backup1Status, ApiKeySlot.BACKUP_1, slotUpdates[ApiKeySlot.BACKUP_1], vaultStatuses[ApiKeySlot.BACKUP_1], now)
-            val backup2 = mergeSlotUpdate(current?.backup2Status, ApiKeySlot.BACKUP_2, slotUpdates[ApiKeySlot.BACKUP_2], vaultStatuses[ApiKeySlot.BACKUP_2], now)
+            val primary = mergeSlotUpdate(current?.primaryStatus, ApiKeySlot.PRIMARY, slotUpdates[ApiKeySlot.PRIMARY], now)
+            val backup1 = mergeSlotUpdate(current?.backup1Status, ApiKeySlot.BACKUP_1, slotUpdates[ApiKeySlot.BACKUP_1], now)
+            val backup2 = mergeSlotUpdate(current?.backup2Status, ApiKeySlot.BACKUP_2, slotUpdates[ApiKeySlot.BACKUP_2], now)
+
+            val effectiveVaultStatuses = mapOf(
+                ApiKeySlot.PRIMARY to primary.vaultStatus,
+                ApiKeySlot.BACKUP_1 to backup1.vaultStatus,
+                ApiKeySlot.BACKUP_2 to backup2.vaultStatus
+            )
+            val availability = providerRegistry.evaluateAvailability(providerId, effectiveVaultStatuses, connMode)
 
             val shouldAdvanceHeader = reqSeq >= (current?.lastCompletedRequestSeq ?: 0L)
             val nextSnapshot = ProviderStatusSnapshot(
@@ -550,15 +596,13 @@ class ThreeKeyFallbackEngine(
         existing: KeySlotStatusSnapshot?,
         slot: ApiKeySlot,
         candidate: KeySlotStatusSnapshot?,
-        vaultStatus: VaultKeyStatus?,
         now: Long
     ): KeySlotStatusSnapshot {
         val current = existing ?: KeySlotStatusSnapshot(slot = slot)
-        val resolvedVault = vaultStatus ?: current.vaultStatus
         return if (candidate != null && candidate.lastUpdatedSeq >= current.lastUpdatedSeq) {
-            candidate.copy(vaultStatus = resolvedVault)
+            candidate
         } else {
-            current.copy(vaultStatus = resolvedVault, lastUpdatedMs = current.lastUpdatedMs ?: now)
+            current.copy(lastUpdatedMs = current.lastUpdatedMs ?: now)
         }
     }
 
