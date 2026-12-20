@@ -4,6 +4,10 @@ import androidx.compose.runtime.Immutable
 import com.tuhin118.morvax.ai.model.AiBounds
 import com.tuhin118.morvax.ai.model.AiErrorType
 import com.tuhin118.morvax.ai.model.AiProviderId
+import com.tuhin118.morvax.ai.model.ApiKeySlot
+import com.tuhin118.morvax.ai.model.ProviderDescriptor
+import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
+import com.tuhin118.morvax.ai.model.ProviderVaultHealth
 import com.tuhin118.morvax.core.security.VaultKeyStatus
 import com.tuhin118.morvax.data.model.ChatMessage
 import com.tuhin118.morvax.data.model.MemoryEntry
@@ -87,9 +91,19 @@ sealed interface MorvaxControlEvent {
     data object RefreshSystemInfo : MorvaxControlEvent
     data object DismissNotice : MorvaxControlEvent
 
-    // Phase 2 AI Provider, Key Vault & Error Control Events
+    // Phase 2 & Phase B Three-Key, Dynamic Provider & Error Control Events
     data class SaveApiKey(val rawApiKey: String) : MorvaxControlEvent
     data object ClearApiKey : MorvaxControlEvent
+    data class SaveProviderApiKey(
+        val providerIdKey: String,
+        val slot: ApiKeySlot,
+        val rawApiKey: String
+    ) : MorvaxControlEvent
+    data class ClearProviderApiKey(
+        val providerIdKey: String,
+        val slot: ApiKeySlot
+    ) : MorvaxControlEvent
+    data class SelectActiveProvider(val providerIdKey: String) : MorvaxControlEvent
     data class UpdateModelId(val modelId: String) : MorvaxControlEvent
     data class UpdateTimeouts(val connectTimeoutMs: Int, val readTimeoutMs: Int) : MorvaxControlEvent
     data class UpdateMaxOutputTokens(val maxOutputTokens: Int) : MorvaxControlEvent
@@ -100,14 +114,26 @@ sealed interface MorvaxControlEvent {
 }
 
 @Immutable
+data class SlotFeedbackUi(
+    val message: String,
+    val isError: Boolean
+)
+
+@Immutable
 data class ActiveAiProviderUiState(
     val providerId: AiProviderId = AiProviderId.GEMINI,
+    val providerIdKey: String = AiProviderId.GEMINI.name,
     val providerDisplayName: String = AiProviderId.GEMINI.displayName,
     val modelId: String = AiProviderId.GEMINI.defaultModelId,
     val keyStatus: VaultKeyStatus = VaultKeyStatus.MISSING,
     val connectTimeoutMs: Int = AiBounds.DEFAULT_CONNECT_TIMEOUT_MS,
     val readTimeoutMs: Int = AiBounds.DEFAULT_READ_TIMEOUT_MS,
     val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS,
+    val providerDescriptors: List<ProviderDescriptor> = emptyList(),
+    val activeProviderSnapshot: ProviderStatusSnapshot? = null,
+    val slotSaveSuccessCounters: Map<ApiKeySlot, Long> = emptyMap(),
+    val slotFeedbackMessages: Map<ApiKeySlot, SlotFeedbackUi> = emptyMap(),
+    val activeSlotOperation: ApiKeySlot? = null,
     val isKeyOperationInProgress: Boolean = false,
     val isConfigOperationInProgress: Boolean = false,
     val apiKeySaveSuccessCounter: Long = 0L,
@@ -117,7 +143,8 @@ data class ActiveAiProviderUiState(
     val configFeedbackIsError: Boolean = false
 ) {
     val hasUsableKey: Boolean
-        get() = keyStatus == VaultKeyStatus.PRESENT
+        get() = activeProviderSnapshot?.availability?.vaultHealth == ProviderVaultHealth.HAS_PRESENT_KEY ||
+            keyStatus == VaultKeyStatus.PRESENT
 
     val keyStatusLabel: String
         get() = when (keyStatus) {
@@ -131,12 +158,12 @@ data class ActiveAiProviderUiState(
 
     val keyStatusDetail: String
         get() = when (keyStatus) {
-            VaultKeyStatus.PRESENT -> "Key Saved (Encrypted via Android Keystore)"
-            VaultKeyStatus.MISSING -> "No API key stored"
-            VaultKeyStatus.CORRUPTED -> "Unavailable (Stored entry corrupted; save key again)"
-            VaultKeyStatus.UNRECOVERABLE -> "Unavailable (Key unrecoverable; clear and save key again)"
-            VaultKeyStatus.TEMPORARY_UNAVAILABLE -> "Unavailable (Keystore temporarily busy)"
-            VaultKeyStatus.STORAGE_UNCERTAIN -> "Unavailable (Storage state uncertain)"
+            VaultKeyStatus.PRESENT -> "At least one encrypted key slot is ready"
+            VaultKeyStatus.MISSING -> "No API key stored across Primary or Backup slots"
+            VaultKeyStatus.CORRUPTED -> "Corrupted slot entry preserved; clear in Settings"
+            VaultKeyStatus.UNRECOVERABLE -> "Master key unrecoverable; clear affected entries"
+            VaultKeyStatus.TEMPORARY_UNAVAILABLE -> "Keystore temporarily unavailable"
+            VaultKeyStatus.STORAGE_UNCERTAIN -> "Storage state uncertain"
         }
 }
 
