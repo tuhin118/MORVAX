@@ -109,7 +109,7 @@ class AiHttpClient {
             }
         }
 
-        var networkAttemptStarted = false
+        var requestDispatched = false
         try {
             val requestBytes = jsonBody.toByteArray(Charsets.UTF_8)
 
@@ -129,11 +129,13 @@ class AiHttpClient {
 
             currentCoroutineContext().ensureActive()
 
-            networkAttemptStarted = true
+            // DNS resolution, TCP connect, and TLS handshake occur inside outputStream acquisition.
+            // Mark requestDispatched = true ONLY after the request body is completely written and flushed.
             connection.outputStream.use { out ->
                 out.write(requestBytes)
                 out.flush()
             }
+            requestDispatched = true
 
             currentCoroutineContext().ensureActive()
 
@@ -188,35 +190,35 @@ class AiHttpClient {
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_TIMEOUT,
                 userMessage = "AI request timed out while waiting for a response.",
-                networkRequestDispatched = networkAttemptStarted
+                networkRequestDispatched = requestDispatched
             )
         } catch (_: UnknownHostException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
                 userMessage = "Unable to reach AI server. Check your internet connection.",
-                networkRequestDispatched = networkAttemptStarted
+                networkRequestDispatched = requestDispatched
             )
         } catch (_: SSLException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
                 userMessage = "Secure TLS connection to AI server failed.",
-                networkRequestDispatched = networkAttemptStarted
+                networkRequestDispatched = requestDispatched
             )
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
                 userMessage = "Network error while communicating with AI server.",
-                networkRequestDispatched = networkAttemptStarted
+                networkRequestDispatched = requestDispatched
             )
         } catch (_: SecurityException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.PERMISSION_DENIED,
                 userMessage = "Network access was denied by system policy.",
-                networkRequestDispatched = networkAttemptStarted
+                networkRequestDispatched = requestDispatched
             )
         } finally {
             cancellationHandle?.dispose()
