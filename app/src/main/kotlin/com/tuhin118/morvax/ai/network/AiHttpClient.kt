@@ -21,7 +21,11 @@ import javax.net.ssl.SSLException
 sealed interface HttpPostOutcome {
     data class Success(val statusCode: Int, val body: String) : HttpPostOutcome
     data class HttpError(val statusCode: Int, val body: String) : HttpPostOutcome
-    data class TransportFailure(val errorType: AiErrorType, val userMessage: String) : HttpPostOutcome
+    data class TransportFailure(
+        val errorType: AiErrorType,
+        val userMessage: String,
+        val networkRequestDispatched: Boolean = true
+    ) : HttpPostOutcome
 }
 
 class AiHttpClient {
@@ -41,19 +45,22 @@ class AiHttpClient {
         } catch (_: IOException) {
             return@withContext HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.INVALID_REQUEST,
-                userMessage = "Invalid AI endpoint URL."
+                userMessage = "Invalid AI endpoint URL.",
+                networkRequestDispatched = false
             )
         } catch (_: IllegalArgumentException) {
             return@withContext HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.INVALID_REQUEST,
-                userMessage = "Invalid AI endpoint URL."
+                userMessage = "Invalid AI endpoint URL.",
+                networkRequestDispatched = false
             )
         }
 
         if (!parsedUrl.protocol.equals("https", ignoreCase = true)) {
             return@withContext HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.INVALID_REQUEST,
-                userMessage = "Only HTTPS endpoints are permitted."
+                userMessage = "Only HTTPS endpoints are permitted.",
+                networkRequestDispatched = false
             )
         }
 
@@ -70,17 +77,20 @@ class AiHttpClient {
             (parsedUrl.openConnection() as? HttpsURLConnection)
                 ?: return@withContext HttpPostOutcome.TransportFailure(
                     errorType = AiErrorType.INVALID_REQUEST,
-                    userMessage = "Secure HTTPS connection could not be initialized."
+                    userMessage = "Secure HTTPS connection could not be initialized.",
+                    networkRequestDispatched = false
                 )
         } catch (_: IOException) {
             return@withContext HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
-                userMessage = "Failed to open network connection."
+                userMessage = "Failed to open network connection.",
+                networkRequestDispatched = false
             )
         } catch (_: SecurityException) {
             return@withContext HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.PERMISSION_DENIED,
-                userMessage = "Network permission is missing or restricted."
+                userMessage = "Network permission is missing or restricted.",
+                networkRequestDispatched = false
             )
         }
 
@@ -99,6 +109,7 @@ class AiHttpClient {
             }
         }
 
+        var networkAttemptStarted = false
         try {
             val requestBytes = jsonBody.toByteArray(Charsets.UTF_8)
 
@@ -118,6 +129,7 @@ class AiHttpClient {
 
             currentCoroutineContext().ensureActive()
 
+            networkAttemptStarted = true
             connection.outputStream.use { out ->
                 out.write(requestBytes)
                 out.flush()
@@ -131,14 +143,16 @@ class AiHttpClient {
                 if (declaredLength > maxResponseBytes.toLong()) {
                     return@withContext HttpPostOutcome.TransportFailure(
                         errorType = AiErrorType.RESPONSE_TOO_LARGE,
-                        userMessage = "AI response exceeded the 512 KB limit and was aborted."
+                        userMessage = "AI response exceeded the 512 KB limit and was aborted.",
+                        networkRequestDispatched = true
                     )
                 }
 
                 val stream = connection.inputStream
                     ?: return@withContext HttpPostOutcome.TransportFailure(
                         errorType = AiErrorType.INVALID_RESPONSE,
-                        userMessage = "Empty response stream from AI server."
+                        userMessage = "Empty response stream from AI server.",
+                        networkRequestDispatched = true
                     )
 
                 when (val readResult = readBoundedStream(stream, maxResponseBytes)) {
@@ -149,7 +163,8 @@ class AiHttpClient {
                     StreamReadResult.LimitExceeded -> {
                         HttpPostOutcome.TransportFailure(
                             errorType = AiErrorType.RESPONSE_TOO_LARGE,
-                            userMessage = "AI response exceeded the 512 KB limit and was aborted without parsing."
+                            userMessage = "AI response exceeded the 512 KB limit and was aborted without parsing.",
+                            networkRequestDispatched = true
                         )
                     }
                 }
@@ -172,31 +187,36 @@ class AiHttpClient {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_TIMEOUT,
-                userMessage = "AI request timed out while waiting for a response."
+                userMessage = "AI request timed out while waiting for a response.",
+                networkRequestDispatched = networkAttemptStarted
             )
         } catch (_: UnknownHostException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
-                userMessage = "Unable to reach AI server. Check your internet connection."
+                userMessage = "Unable to reach AI server. Check your internet connection.",
+                networkRequestDispatched = networkAttemptStarted
             )
         } catch (_: SSLException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
-                userMessage = "Secure TLS connection to AI server failed."
+                userMessage = "Secure TLS connection to AI server failed.",
+                networkRequestDispatched = networkAttemptStarted
             )
         } catch (_: IOException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.NETWORK_UNAVAILABLE,
-                userMessage = "Network error while communicating with AI server."
+                userMessage = "Network error while communicating with AI server.",
+                networkRequestDispatched = networkAttemptStarted
             )
         } catch (_: SecurityException) {
             currentCoroutineContext().ensureActive()
             HttpPostOutcome.TransportFailure(
                 errorType = AiErrorType.PERMISSION_DENIED,
-                userMessage = "Network access was denied by system policy."
+                userMessage = "Network access was denied by system policy.",
+                networkRequestDispatched = networkAttemptStarted
             )
         } finally {
             cancellationHandle?.dispose()
