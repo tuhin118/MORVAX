@@ -194,6 +194,39 @@ class ApiKeyVault(context: Context) {
                     }
                 }
 
+                // Correction 1: Never overwrite a CORRUPTED, UNRECOVERABLE, or uncertain slot entry.
+                // Corrupted entries remain preserved until the user explicitly confirms Clear in Settings.
+                if (!previousEntry.isNullOrEmpty()) {
+                    when (inspectSlotStatusLocked(slotKey)) {
+                        VaultKeyStatus.PRESENT,
+                        VaultKeyStatus.MISSING -> {
+                            // Safe to replace valid existing key or empty placeholder.
+                        }
+                        VaultKeyStatus.CORRUPTED -> {
+                            return@withLock VaultSaveResult.Failure(
+                                error = VaultError.VAULT_KEY_CORRUPTED,
+                                previousKeyPreserved = true,
+                                userMessage = "Existing slot entry is corrupted and preserved; clear it in Settings before saving a new key."
+                            )
+                        }
+                        VaultKeyStatus.UNRECOVERABLE -> {
+                            return@withLock VaultSaveResult.Failure(
+                                error = VaultError.VAULT_KEY_UNRECOVERABLE,
+                                previousKeyPreserved = true,
+                                userMessage = "Existing slot entry is unrecoverable; clear affected entries in Settings first."
+                            )
+                        }
+                        VaultKeyStatus.TEMPORARY_UNAVAILABLE,
+                        VaultKeyStatus.STORAGE_UNCERTAIN -> {
+                            return@withLock VaultSaveResult.Failure(
+                                error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
+                                previousKeyPreserved = true,
+                                userMessage = "Cannot verify existing slot state safely; existing encrypted entry preserved."
+                            )
+                        }
+                    }
+                }
+
                 val hasExistingEntries = when (val check = hasAnyStoredEntriesSafely()) {
                     is HasEntriesResult.Success -> check.hasEntries
                     is HasEntriesResult.Failure -> {
@@ -206,7 +239,6 @@ class ApiKeyVault(context: Context) {
                 }
 
                 // Never delete or regenerate the Master Key while any encrypted entry exists.
-                // A dead Master Key alias may only be replaced if the vault contains zero stored entries.
                 val encryptedPayload = when (
                     val enc = encryptPayload(
                         slotKey = slotKey,
@@ -552,7 +584,6 @@ class ApiKeyVault(context: Context) {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: AEADBadTagException) {
-            // Never auto-delete corrupted ciphertext; user must confirm Clear in Settings.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_CORRUPTED,
                 entryCleared = false,
