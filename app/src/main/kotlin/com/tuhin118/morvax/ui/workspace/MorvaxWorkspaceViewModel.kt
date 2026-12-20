@@ -10,6 +10,8 @@ import com.tuhin118.morvax.ai.model.AiError
 import com.tuhin118.morvax.ai.model.AiErrorType
 import com.tuhin118.morvax.ai.model.AiProviderConfig
 import com.tuhin118.morvax.ai.model.AiRole
+import com.tuhin118.morvax.ai.model.ApiKeySlot
+import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
 import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.security.VaultClearResult
 import com.tuhin118.morvax.core.security.VaultKeyStatus
@@ -24,6 +26,7 @@ import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
 import com.tuhin118.morvax.core.state.PerformanceProfile
 import com.tuhin118.morvax.core.state.ReducedMotionSetting
+import com.tuhin118.morvax.core.state.SlotFeedbackUi
 import com.tuhin118.morvax.core.system.ConnectivityMonitor
 import com.tuhin118.morvax.core.system.DeviceDiagnostics
 import com.tuhin118.morvax.data.model.LocalCommandType
@@ -77,7 +80,9 @@ class MorvaxWorkspaceViewModel(
             diagnostics = deviceDiagnostics.capture(),
             activeAiProvider = mapConfigToUiState(
                 config = aiProviderConfigRepository.config.value,
-                current = ActiveAiProviderUiState()
+                current = ActiveAiProviderUiState(
+                    providerDescriptors = aiProviderManager.getAllProviderDescriptors()
+                )
             )
         )
     )
@@ -118,10 +123,30 @@ class MorvaxWorkspaceViewModel(
         viewModelScope.launch {
             aiProviderConfigRepository.config.collectLatest { config ->
                 _uiState.update { state ->
+                    val snapshot = aiProviderManager.providerStatuses.value[config.providerIdKey]
                     state.copy(
                         activeAiProvider = mapConfigToUiState(
                             config = config,
-                            current = state.activeAiProvider
+                            current = state.activeAiProvider.copy(
+                                providerDescriptors = aiProviderManager.getAllProviderDescriptors(),
+                                activeProviderSnapshot = snapshot ?: state.activeAiProvider.activeProviderSnapshot
+                            )
+                        )
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            aiProviderManager.providerStatuses.collectLatest { snapshotsMap ->
+                _uiState.update { state ->
+                    val activeKey = state.activeAiProvider.providerIdKey
+                    val snapshot = snapshotsMap[activeKey]
+                    val summaryStatus = resolveSummaryVaultStatus(snapshot) ?: state.activeAiProvider.keyStatus
+                    state.copy(
+                        activeAiProvider = state.activeAiProvider.copy(
+                            keyStatus = summaryStatus,
+                            activeProviderSnapshot = snapshot ?: state.activeAiProvider.activeProviderSnapshot,
+                            providerDescriptors = aiProviderManager.getAllProviderDescriptors()
                         )
                     )
                 }
@@ -146,7 +171,8 @@ class MorvaxWorkspaceViewModel(
                     preferencesRepository.setActiveThreadId(resolvedId)
                 }
                 memoryRepository.loadAllConsented()
-                val keyStatus = apiKeyVault.getGeminiKeyStatus()
+                val snapshot = aiProviderManager.refreshActiveProviderStatus()
+                val keyStatus = resolveSummaryVaultStatus(snapshot) ?: aiProviderManager.getActiveKeyStatus()
                 val diagSnapshot = deviceDiagnostics.capture()
 
                 if (isCurrentToken(token) && isActive) {
@@ -169,7 +195,11 @@ class MorvaxWorkspaceViewModel(
                             isOperationActive = false,
                             statusDetail = "MORVAX Ready",
                             diagnostics = diagSnapshot,
-                            activeAiProvider = state.activeAiProvider.copy(keyStatus = keyStatus)
+                            activeAiProvider = state.activeAiProvider.copy(
+                                keyStatus = keyStatus,
+                                providerDescriptors = aiProviderManager.getAllProviderDescriptors(),
+                                activeProviderSnapshot = snapshot ?: state.activeAiProvider.activeProviderSnapshot
+                            )
                         )
                     }
                 }
@@ -218,8 +248,33 @@ class MorvaxWorkspaceViewModel(
             MorvaxControlEvent.DismissNotice -> {
                 _uiState.update { it.copy(transientNotice = null) }
             }
-            is MorvaxControlEvent.SaveApiKey -> handleSaveApiKey(event.rawApiKey)
-            MorvaxControlEvent.ClearApiKey -> handleClearApiKey()
+            is MorvaxControlEvent.SaveApiKey -> {
+                handleSaveProviderApiKey(
+                    providerIdKey = _uiState.value.activeAiProvider.providerIdKey,
+                    slot = ApiKeySlot.PRIMARY,
+                    rawApiKey = event.rawApiKey
+                )
+            }
+            MorvaxControlEvent.ClearApiKey -> {
+                handleClearProviderApiKey(
+                    providerIdKey = _uiState.value.activeAiProvider.providerIdKey,
+                    slot = ApiKeySlot.PRIMARY
+                )
+            }
+            is MorvaxControlEvent.SaveProviderApiKey -> {
+                handleSaveProviderApiKey(
+                    providerIdKey = event.providerIdKey,
+                    slot = event.slot,
+                    rawApiKey = event.rawApiKey
+                )
+            }
+            is MorvaxControlEvent.ClearProviderApiKey -> {
+                handleClearProviderApiKey(
+                    providerIdKey = event.providerIdKey,
+                    slot = event.slot
+                )
+            }
+            is MorvaxControlEvent.SelectActiveProvider -> handleSelectActiveProvider(event.providerIdKey)
             is MorvaxControlEvent.UpdateModelId -> handleUpdateModelId(event.modelId)
             is MorvaxControlEvent.UpdateTimeouts -> handleUpdateTimeouts(
                 event.connectTimeoutMs,
@@ -265,7 +320,8 @@ class MorvaxWorkspaceViewModel(
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
                             vaultFeedbackMessage = null,
-                            configFeedbackMessage = null
+                            configFeedbackMessage = null,
+                            slotFeedbackMessages = emptyMap()
                         )
                     )
                 }
@@ -383,7 +439,7 @@ class MorvaxWorkspaceViewModel(
                         metadata = mapOf(
                             LogMetadataKey.CONNECTION_MODE to LogScalar.Text(connectionMode.name),
                             LogMetadataKey.PROVIDER_ID to LogScalar.Text(
-                                _uiState.value.activeAiProvider.providerId.name
+                                _uiState.value.activeAiProvider.providerIdKey
                             )
                         )
                     )
@@ -531,7 +587,7 @@ class MorvaxWorkspaceViewModel(
                     }
                     appendLine("Intent Detected: ACTION_REQUEST (Advisory Confidence: $formattedConfidence)")
                     appendLine("Interpreted Goal: ${analysis.interpretedGoal}")
-                    append("Note: System and tool action execution is not enabled in Phase 2 (scheduled for Phase 3). No device action was executed.")
+                    append("Note: System and tool action execution is not enabled yet. No device action was executed.")
                 }
 
                 conversationRepository.appendMessage(
@@ -568,7 +624,7 @@ class MorvaxWorkspaceViewModel(
                         statusDetail = if (analysis.requiresClarification) {
                             "Action clarification required"
                         } else {
-                            "Action intent logged (Phase 3 pending)"
+                            "Action intent logged"
                         },
                         lastIntentSnapshot = snapshot,
                         activeClarificationPrompt = if (analysis.requiresClarification) {
@@ -685,10 +741,14 @@ class MorvaxWorkspaceViewModel(
 
         val providerState = _uiState.value.activeAiProvider
         val errMetadata = buildMap {
-            put(LogMetadataKey.PROVIDER_ID, LogScalar.Text(providerState.providerId.name))
+            put(LogMetadataKey.PROVIDER_ID, LogScalar.Text(providerState.providerIdKey))
             put(LogMetadataKey.MODEL_ID, LogScalar.Text(providerState.modelId))
             put(LogMetadataKey.ERROR_TYPE, LogScalar.Text(error.type.name))
             error.httpStatusCode?.let { put(LogMetadataKey.HTTP_STATUS, LogScalar.IntVal(it)) }
+            error.fallbackSummary?.let {
+                put(LogMetadataKey.ATTEMPT_COUNT, LogScalar.IntVal(it.networkAttempts))
+                put(LogMetadataKey.SLOTS_INSPECTED, LogScalar.IntVal(it.slotsInspected))
+            }
             put(LogMetadataKey.DURATION_MS, LogScalar.LongVal(durationMs))
         }
         systemLogManager.log(
@@ -697,20 +757,10 @@ class MorvaxWorkspaceViewModel(
             metadata = errMetadata
         )
 
-        val shouldRefreshKeyStatus = error.type in setOf(
-            AiErrorType.MISSING_API_KEY,
-            AiErrorType.INVALID_API_KEY,
-            AiErrorType.UNAUTHENTICATED,
-            AiErrorType.API_KEY_RESTRICTED,
-            AiErrorType.VAULT_KEY_CORRUPTED,
-            AiErrorType.VAULT_KEY_UNRECOVERABLE,
-            AiErrorType.VAULT_TEMPORARY_UNAVAILABLE
-        )
-        val refreshedKeyStatus = if (shouldRefreshKeyStatus) {
-            apiKeyVault.getGeminiKeyStatus().also { logVaultStatusIfChanged(it) }
-        } else {
-            providerState.keyStatus
-        }
+        val latestSummary = resolveSummaryVaultStatus(
+            aiProviderManager.providerStatuses.value[providerState.providerIdKey]
+        ) ?: providerState.keyStatus
+        logVaultStatusIfChanged(latestSummary)
 
         if (!isCurrentToken(token)) return
 
@@ -725,7 +775,7 @@ class MorvaxWorkspaceViewModel(
                     httpStatusCode = error.httpStatusCode,
                     userMessage = error.userMessage
                 ),
-                activeAiProvider = state.activeAiProvider.copy(keyStatus = refreshedKeyStatus)
+                activeAiProvider = state.activeAiProvider.copy(keyStatus = latestSummary)
             )
         }
     }
@@ -734,14 +784,20 @@ class MorvaxWorkspaceViewModel(
         val diag = deviceDiagnostics.capture()
         _uiState.update { it.copy(diagnostics = diag) }
         val providerState = _uiState.value.activeAiProvider
+        val snap = providerState.activeProviderSnapshot
+        val slotSummary = if (snap != null) {
+            "P:${snap.primaryStatus.vaultStatus.name}, B1:${snap.backup1Status.vaultStatus.name}, B2:${snap.backup2Status.vaultStatus.name}"
+        } else {
+            providerState.keyStatusLabel
+        }
         return buildString {
-            appendLine("MORVAX Local Diagnostics (Phase 2)")
+            appendLine("MORVAX Local Diagnostics")
             appendLine("• Device: ${diag.manufacturer} ${diag.deviceModel}")
             appendLine("• Android: ${diag.androidVersion} (SDK ${diag.sdkInt})")
             appendLine("• RAM: ${diag.availableRamMb} MB free / ${diag.totalRamMb} MB total")
             appendLine("• ConnectionMode: ${mode.name}")
             appendLine("• AI Provider: ${providerState.providerDisplayName} (${providerState.modelId})")
-            appendLine("• API Key Status: ${providerState.keyStatusLabel}")
+            appendLine("• Key Slots: $slotSummary")
             appendLine("• PowerSave: ${diag.isPowerSaveMode} | Sys Reduced Motion: ${diag.isSystemReducedMotion}")
             append("• Consented Memory Entries: ${_uiState.value.memoryItems.size}")
         }
@@ -785,29 +841,43 @@ class MorvaxWorkspaceViewModel(
             eventCode = SystemLogEventCode.VAULT_STATUS_CHANGED,
             source = SystemLogSource.API_KEY_VAULT,
             metadata = mapOf(
-                LogMetadataKey.PROVIDER_ID to LogScalar.Text(_uiState.value.activeAiProvider.providerId.name),
+                LogMetadataKey.PROVIDER_ID to LogScalar.Text(_uiState.value.activeAiProvider.providerIdKey),
                 LogMetadataKey.VAULT_STATUS to LogScalar.Text(newStatus.name)
             ),
             severityOverride = severity
         )
     }
 
-    private fun handleSaveApiKey(rawApiKey: String) {
+    private fun handleSaveProviderApiKey(
+        providerIdKey: String,
+        slot: ApiKeySlot,
+        rawApiKey: String
+    ) {
         if (_uiState.value.activeAiProvider.isKeyOperationInProgress) return
 
         viewModelScope.launch {
             _uiState.update { state ->
+                val updatedMsgs = state.activeAiProvider.slotFeedbackMessages - slot
                 state.copy(
                     activeAiProvider = state.activeAiProvider.copy(
                         isKeyOperationInProgress = true,
-                        vaultFeedbackMessage = null
+                        activeSlotOperation = slot,
+                        vaultFeedbackMessage = null,
+                        slotFeedbackMessages = updatedMsgs
                     )
                 )
             }
             try {
-                val saveResult = apiKeyVault.saveGeminiApiKey(rawApiKey)
-                val latestStatus = apiKeyVault.getGeminiKeyStatus()
-                lastLoggedVaultStatus = latestStatus
+                val saveResult = apiKeyVault.saveProviderKey(
+                    providerId = providerIdKey,
+                    slot = slot,
+                    rawApiKey = rawApiKey
+                )
+                val updatedSnapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
+                val slotStatus = slotVaultStatus(updatedSnapshot, slot)
+                val summaryStatus = resolveSummaryVaultStatus(updatedSnapshot)
+                    ?: aiProviderManager.getActiveKeyStatus()
+                lastLoggedVaultStatus = summaryStatus
 
                 when (saveResult) {
                     VaultSaveResult.Success -> {
@@ -815,24 +885,39 @@ class MorvaxWorkspaceViewModel(
                             eventCode = SystemLogEventCode.API_KEY_SAVED,
                             source = SystemLogSource.API_KEY_VAULT,
                             metadata = mapOf(
-                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
-                                    _uiState.value.activeAiProvider.providerId.name
-                                ),
-                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                                LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name),
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(slotStatus.name)
                             )
                         )
                         _uiState.update { state ->
+                            val newCounters = state.activeAiProvider.slotSaveSuccessCounters.toMutableMap()
+                            newCounters[slot] = (newCounters[slot] ?: 0L) + 1L
+                            val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                            newFeedback[slot] = SlotFeedbackUi(
+                                message = "${slot.displayLabel} key saved securely.",
+                                isError = false
+                            )
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
-                                    keyStatus = latestStatus,
+                                    keyStatus = summaryStatus,
+                                    activeProviderSnapshot = updatedSnapshot ?: state.activeAiProvider.activeProviderSnapshot,
                                     isKeyOperationInProgress = false,
-                                    apiKeySaveSuccessCounter = state.activeAiProvider.apiKeySaveSuccessCounter + 1L,
-                                    vaultFeedbackMessage = "Gemini API key saved securely.",
+                                    activeSlotOperation = null,
+                                    slotSaveSuccessCounters = newCounters,
+                                    slotFeedbackMessages = newFeedback,
+                                    apiKeySaveSuccessCounter = if (slot == ApiKeySlot.PRIMARY) {
+                                        state.activeAiProvider.apiKeySaveSuccessCounter + 1L
+                                    } else {
+                                        state.activeAiProvider.apiKeySaveSuccessCounter
+                                    },
+                                    vaultFeedbackMessage = "${slot.displayLabel} API key saved securely.",
                                     vaultFeedbackIsError = false
                                 ),
                                 aiErrorState = if (state.aiErrorState?.errorType in setOf(
                                         AiErrorType.MISSING_API_KEY,
                                         AiErrorType.INVALID_API_KEY,
+                                        AiErrorType.UNAUTHENTICATED,
                                         AiErrorType.VAULT_KEY_CORRUPTED,
                                         AiErrorType.VAULT_KEY_UNRECOVERABLE
                                     )
@@ -841,7 +926,7 @@ class MorvaxWorkspaceViewModel(
                                 } else {
                                     state.aiErrorState
                                 },
-                                transientNotice = "API key saved."
+                                transientNotice = "${slot.displayLabel} API key saved."
                             )
                         }
                     }
@@ -850,18 +935,26 @@ class MorvaxWorkspaceViewModel(
                             eventCode = SystemLogEventCode.API_KEY_SAVE_FAILED,
                             source = SystemLogSource.API_KEY_VAULT,
                             metadata = mapOf(
-                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
-                                    _uiState.value.activeAiProvider.providerId.name
-                                ),
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                                LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name),
                                 LogMetadataKey.VAULT_ERROR to LogScalar.Text(saveResult.error.name),
-                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(slotStatus.name)
                             )
                         )
+                        // Do NOT increment slotSaveSuccessCounters[slot] so UI keeps input intact.
                         _uiState.update { state ->
+                            val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                            newFeedback[slot] = SlotFeedbackUi(
+                                message = saveResult.userMessage,
+                                isError = true
+                            )
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
-                                    keyStatus = latestStatus,
+                                    keyStatus = summaryStatus,
+                                    activeProviderSnapshot = updatedSnapshot ?: state.activeAiProvider.activeProviderSnapshot,
                                     isKeyOperationInProgress = false,
+                                    activeSlotOperation = null,
+                                    slotFeedbackMessages = newFeedback,
                                     vaultFeedbackMessage = saveResult.userMessage,
                                     vaultFeedbackIsError = true
                                 ),
@@ -873,25 +966,25 @@ class MorvaxWorkspaceViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
-                val fallbackStatus = try {
-                    apiKeyVault.getGeminiKeyStatus()
-                } catch (innerCe: CancellationException) {
-                    throw innerCe
-                } catch (_: Exception) {
-                    _uiState.value.activeAiProvider.keyStatus
-                }
                 systemLogManager.log(
                     eventCode = SystemLogEventCode.API_KEY_SAVE_FAILED,
                     source = SystemLogSource.API_KEY_VAULT,
                     metadata = mapOf(
-                        LogMetadataKey.VAULT_STATUS to LogScalar.Text(fallbackStatus.name)
+                        LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                        LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name)
                     )
                 )
                 _uiState.update { state ->
+                    val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                    newFeedback[slot] = SlotFeedbackUi(
+                        message = "Failed to save ${slot.displayLabel} key safely.",
+                        isError = true
+                    )
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
-                            keyStatus = fallbackStatus,
                             isKeyOperationInProgress = false,
+                            activeSlotOperation = null,
+                            slotFeedbackMessages = newFeedback,
                             vaultFeedbackMessage = "Failed to save API key safely.",
                             vaultFeedbackIsError = true
                         )
@@ -901,22 +994,34 @@ class MorvaxWorkspaceViewModel(
         }
     }
 
-    private fun handleClearApiKey() {
+    private fun handleClearProviderApiKey(
+        providerIdKey: String,
+        slot: ApiKeySlot
+    ) {
         if (_uiState.value.activeAiProvider.isKeyOperationInProgress) return
 
         viewModelScope.launch {
             _uiState.update { state ->
+                val updatedMsgs = state.activeAiProvider.slotFeedbackMessages - slot
                 state.copy(
                     activeAiProvider = state.activeAiProvider.copy(
                         isKeyOperationInProgress = true,
-                        vaultFeedbackMessage = null
+                        activeSlotOperation = slot,
+                        vaultFeedbackMessage = null,
+                        slotFeedbackMessages = updatedMsgs
                     )
                 )
             }
             try {
-                val clearResult = apiKeyVault.clearGeminiApiKey()
-                val latestStatus = apiKeyVault.getGeminiKeyStatus()
-                lastLoggedVaultStatus = latestStatus
+                val clearResult = apiKeyVault.clearProviderKey(
+                    providerId = providerIdKey,
+                    slot = slot
+                )
+                val updatedSnapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
+                val slotStatus = slotVaultStatus(updatedSnapshot, slot)
+                val summaryStatus = resolveSummaryVaultStatus(updatedSnapshot)
+                    ?: aiProviderManager.getActiveKeyStatus()
+                lastLoggedVaultStatus = summaryStatus
 
                 when (clearResult) {
                     VaultClearResult.Success -> {
@@ -924,21 +1029,28 @@ class MorvaxWorkspaceViewModel(
                             eventCode = SystemLogEventCode.API_KEY_CLEARED,
                             source = SystemLogSource.API_KEY_VAULT,
                             metadata = mapOf(
-                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
-                                    _uiState.value.activeAiProvider.providerId.name
-                                ),
-                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(latestStatus.name)
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                                LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name),
+                                LogMetadataKey.VAULT_STATUS to LogScalar.Text(slotStatus.name)
                             )
                         )
                         _uiState.update { state ->
+                            val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                            newFeedback[slot] = SlotFeedbackUi(
+                                message = "${slot.displayLabel} slot cleared.",
+                                isError = false
+                            )
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
-                                    keyStatus = latestStatus,
+                                    keyStatus = summaryStatus,
+                                    activeProviderSnapshot = updatedSnapshot ?: state.activeAiProvider.activeProviderSnapshot,
                                     isKeyOperationInProgress = false,
-                                    vaultFeedbackMessage = "Stored Gemini API key cleared.",
+                                    activeSlotOperation = null,
+                                    slotFeedbackMessages = newFeedback,
+                                    vaultFeedbackMessage = "${slot.displayLabel} API key cleared.",
                                     vaultFeedbackIsError = false
                                 ),
-                                transientNotice = "API key cleared."
+                                transientNotice = "${slot.displayLabel} key cleared."
                             )
                         }
                     }
@@ -947,17 +1059,24 @@ class MorvaxWorkspaceViewModel(
                             eventCode = SystemLogEventCode.API_KEY_CLEAR_FAILED,
                             source = SystemLogSource.API_KEY_VAULT,
                             metadata = mapOf(
-                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(
-                                    _uiState.value.activeAiProvider.providerId.name
-                                ),
+                                LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                                LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name),
                                 LogMetadataKey.VAULT_ERROR to LogScalar.Text(clearResult.error.name)
                             )
                         )
                         _uiState.update { state ->
+                            val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                            newFeedback[slot] = SlotFeedbackUi(
+                                message = clearResult.userMessage,
+                                isError = true
+                            )
                             state.copy(
                                 activeAiProvider = state.activeAiProvider.copy(
-                                    keyStatus = latestStatus,
+                                    keyStatus = summaryStatus,
+                                    activeProviderSnapshot = updatedSnapshot ?: state.activeAiProvider.activeProviderSnapshot,
                                     isKeyOperationInProgress = false,
+                                    activeSlotOperation = null,
+                                    slotFeedbackMessages = newFeedback,
                                     vaultFeedbackMessage = clearResult.userMessage,
                                     vaultFeedbackIsError = true
                                 ),
@@ -971,14 +1090,88 @@ class MorvaxWorkspaceViewModel(
             } catch (_: Exception) {
                 systemLogManager.log(
                     eventCode = SystemLogEventCode.API_KEY_CLEAR_FAILED,
-                    source = SystemLogSource.API_KEY_VAULT
+                    source = SystemLogSource.API_KEY_VAULT,
+                    metadata = mapOf(
+                        LogMetadataKey.PROVIDER_ID to LogScalar.Text(providerIdKey),
+                        LogMetadataKey.KEY_SLOT to LogScalar.Text(slot.name)
+                    )
                 )
                 _uiState.update { state ->
+                    val newFeedback = state.activeAiProvider.slotFeedbackMessages.toMutableMap()
+                    newFeedback[slot] = SlotFeedbackUi(
+                        message = "Failed to clear ${slot.displayLabel} key.",
+                        isError = true
+                    )
                     state.copy(
                         activeAiProvider = state.activeAiProvider.copy(
                             isKeyOperationInProgress = false,
+                            activeSlotOperation = null,
+                            slotFeedbackMessages = newFeedback,
                             vaultFeedbackMessage = "Failed to clear stored API key.",
                             vaultFeedbackIsError = true
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleSelectActiveProvider(providerIdKey: String) {
+        if (_uiState.value.activeAiProvider.isConfigOperationInProgress) return
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    activeAiProvider = state.activeAiProvider.copy(
+                        isConfigOperationInProgress = true,
+                        configFeedbackMessage = null
+                    )
+                )
+            }
+            try {
+                // Strictly delegate to AiProviderManager so unimplemented providers cannot bypass validation.
+                when (val result = aiProviderManager.selectActiveProvider(providerIdKey)) {
+                    ConfigUpdateResult.Success -> {
+                        val snapshot = aiProviderManager.refreshActiveProviderStatus()
+                        val summaryStatus = resolveSummaryVaultStatus(snapshot)
+                            ?: aiProviderManager.getActiveKeyStatus()
+                        lastLoggedVaultStatus = summaryStatus
+                        _uiState.update { state ->
+                            state.copy(
+                                activeAiProvider = state.activeAiProvider.copy(
+                                    keyStatus = summaryStatus,
+                                    activeProviderSnapshot = snapshot ?: state.activeAiProvider.activeProviderSnapshot,
+                                    providerDescriptors = aiProviderManager.getAllProviderDescriptors(),
+                                    isConfigOperationInProgress = false,
+                                    configFeedbackMessage = "Active provider updated.",
+                                    configFeedbackIsError = false
+                                ),
+                                transientNotice = "Active provider updated."
+                            )
+                        }
+                    }
+                    is ConfigUpdateResult.Failure -> {
+                        _uiState.update { state ->
+                            state.copy(
+                                activeAiProvider = state.activeAiProvider.copy(
+                                    isConfigOperationInProgress = false,
+                                    configFeedbackMessage = result.userMessage,
+                                    configFeedbackIsError = true
+                                ),
+                                transientNotice = result.userMessage
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        activeAiProvider = state.activeAiProvider.copy(
+                            isConfigOperationInProgress = false,
+                            configFeedbackMessage = "Failed to switch AI provider.",
+                            configFeedbackIsError = true
                         )
                     )
                 }
@@ -1213,19 +1406,29 @@ class MorvaxWorkspaceViewModel(
     private fun refreshSystemAndVaultStatus() {
         connectivityMonitor.refresh()
         viewModelScope.launch {
-            val keyStatus = try {
-                apiKeyVault.getGeminiKeyStatus()
+            val snapshot = try {
+                aiProviderManager.refreshActiveProviderStatus()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            }
+            val keyStatus = resolveSummaryVaultStatus(snapshot) ?: try {
+                aiProviderManager.getActiveKeyStatus()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
                 VaultKeyStatus.TEMPORARY_UNAVAILABLE
             }
-            // Deduplicated: logs ONLY when VaultKeyStatus actually changes.
             logVaultStatusIfChanged(keyStatus)
             _uiState.update { state ->
                 state.copy(
                     diagnostics = deviceDiagnostics.capture(),
-                    activeAiProvider = state.activeAiProvider.copy(keyStatus = keyStatus)
+                    activeAiProvider = state.activeAiProvider.copy(
+                        keyStatus = keyStatus,
+                        activeProviderSnapshot = snapshot ?: state.activeAiProvider.activeProviderSnapshot,
+                        providerDescriptors = aiProviderManager.getAllProviderDescriptors()
+                    )
                 )
             }
         }
@@ -1570,12 +1773,41 @@ class MorvaxWorkspaceViewModel(
     ): ActiveAiProviderUiState {
         return current.copy(
             providerId = config.activeProviderId,
+            providerIdKey = config.providerIdKey,
             providerDisplayName = config.activeProviderId.displayName,
             modelId = config.modelId,
             connectTimeoutMs = config.connectTimeoutMs,
             readTimeoutMs = config.readTimeoutMs,
             maxOutputTokens = config.maxOutputTokens
         )
+    }
+
+    private fun slotVaultStatus(
+        snapshot: ProviderStatusSnapshot?,
+        slot: ApiKeySlot
+    ): VaultKeyStatus {
+        return when (slot) {
+            ApiKeySlot.PRIMARY -> snapshot?.primaryStatus?.vaultStatus ?: VaultKeyStatus.MISSING
+            ApiKeySlot.BACKUP_1 -> snapshot?.backup1Status?.vaultStatus ?: VaultKeyStatus.MISSING
+            ApiKeySlot.BACKUP_2 -> snapshot?.backup2Status?.vaultStatus ?: VaultKeyStatus.MISSING
+        }
+    }
+
+    private fun resolveSummaryVaultStatus(snapshot: ProviderStatusSnapshot?): VaultKeyStatus? {
+        if (snapshot == null) return null
+        val statuses = listOf(
+            snapshot.primaryStatus.vaultStatus,
+            snapshot.backup1Status.vaultStatus,
+            snapshot.backup2Status.vaultStatus
+        )
+        return when {
+            statuses.any { it == VaultKeyStatus.PRESENT } -> VaultKeyStatus.PRESENT
+            statuses.all { it == VaultKeyStatus.MISSING } -> VaultKeyStatus.MISSING
+            statuses.any { it == VaultKeyStatus.UNRECOVERABLE } -> VaultKeyStatus.UNRECOVERABLE
+            statuses.any { it == VaultKeyStatus.TEMPORARY_UNAVAILABLE || it == VaultKeyStatus.STORAGE_UNCERTAIN } ->
+                VaultKeyStatus.TEMPORARY_UNAVAILABLE
+            else -> VaultKeyStatus.CORRUPTED
+        }
     }
 
     private fun nextOperationToken(): Long {
