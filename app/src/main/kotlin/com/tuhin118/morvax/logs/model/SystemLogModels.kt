@@ -37,6 +37,8 @@ enum class SystemLogSource(val moduleId: String) {
     API_KEY_VAULT("ApiKeyVault"),
     AI_PROVIDER_MANAGER("AiProviderManager"),
     AI_CONFIG_REPO("AiProviderConfigRepository"),
+    THREE_KEY_FALLBACK_ENGINE("ThreeKeyFallbackEngine"),
+    PROVIDER_REGISTRY("DynamicProviderRegistry"),
     INTENT_ENGINE("IntentUnderstandingEngine"),
     CONVERSATION_REPO("ConversationRepository"),
     MEMORY_REPO("MemoryRepository"),
@@ -123,6 +125,18 @@ enum class SystemLogEventCode(
         defaultSeverity = SystemLogSeverity.INFO,
         staticDescription = "Encrypted key vault usability status changed."
     ),
+    API_KEY_FALLBACK_TRIGGERED(
+        code = "API_KEY_FALLBACK_TRIGGERED",
+        category = SystemLogCategory.AI_PROVIDER,
+        defaultSeverity = SystemLogSeverity.WARN,
+        staticDescription = "AI request rotated to next configured API key slot."
+    ),
+    API_KEY_ALL_SLOTS_FAILED(
+        code = "API_KEY_ALL_SLOTS_FAILED",
+        category = SystemLogCategory.AI_PROVIDER,
+        defaultSeverity = SystemLogSeverity.ERROR,
+        staticDescription = "All configured API key slots failed for the request."
+    ),
     AI_CONFIG_UPDATED(
         code = "AI_CONFIG_UPDATED",
         category = SystemLogCategory.AI_PROVIDER,
@@ -200,6 +214,8 @@ enum class SystemLogEventCode(
 enum class LogMetadataKey(val keyName: String) {
     PROVIDER_ID("provider_id"),
     MODEL_ID("model_id"),
+    KEY_SLOT("key_slot"),
+    ATTEMPT_COUNT("attempt_count"),
     HTTP_STATUS("http_status"),
     ERROR_TYPE("error_type"),
     INTENT_TYPE("intent_type"),
