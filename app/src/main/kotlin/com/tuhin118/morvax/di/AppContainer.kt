@@ -3,10 +3,12 @@ package com.tuhin118.morvax.di
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.tuhin118.morvax.ai.fallback.ThreeKeyFallbackEngine
 import com.tuhin118.morvax.ai.manager.AiProviderConfigRepository
 import com.tuhin118.morvax.ai.manager.AiProviderManager
 import com.tuhin118.morvax.ai.network.AiHttpClient
 import com.tuhin118.morvax.ai.providers.GeminiProviderAdapter
+import com.tuhin118.morvax.ai.registry.DynamicProviderRegistry
 import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.system.ConnectivityMonitor
 import com.tuhin118.morvax.core.system.DeviceDiagnostics
@@ -71,13 +73,9 @@ class AppContainer(context: Context) {
         DeviceDiagnostics(appContext)
     }
 
-    // Phase 2 Security, AI Provider & Intent Singletons
+    // Phase 2 & Phase B Security, Provider Registry, Fallback & Intent Singletons
     val apiKeyVault: ApiKeyVault by lazy {
         ApiKeyVault(appContext)
-    }
-
-    val aiProviderConfigRepository: AiProviderConfigRepository by lazy {
-        AiProviderConfigRepository(appContext)
     }
 
     val aiHttpClient: AiHttpClient by lazy {
@@ -88,12 +86,35 @@ class AppContainer(context: Context) {
         GeminiProviderAdapter(aiHttpClient)
     }
 
+    val dynamicProviderRegistry: DynamicProviderRegistry by lazy {
+        DynamicProviderRegistry(
+            initialAdapters = listOf(geminiProviderAdapter)
+        )
+    }
+
+    val aiProviderConfigRepository: AiProviderConfigRepository by lazy {
+        AiProviderConfigRepository(
+            context = appContext,
+            providerRegistry = dynamicProviderRegistry
+        )
+    }
+
+    val threeKeyFallbackEngine: ThreeKeyFallbackEngine by lazy {
+        ThreeKeyFallbackEngine(
+            providerRegistry = dynamicProviderRegistry,
+            apiKeyVault = apiKeyVault,
+            connectivityMonitor = connectivityMonitor,
+            systemLogManager = systemLogManager
+        )
+    }
+
     val aiProviderManager: AiProviderManager by lazy {
         AiProviderManager(
             configRepository = aiProviderConfigRepository,
+            providerRegistry = dynamicProviderRegistry,
+            fallbackEngine = threeKeyFallbackEngine,
             apiKeyVault = apiKeyVault,
-            connectivityMonitor = connectivityMonitor,
-            registeredProviders = listOf(geminiProviderAdapter)
+            systemLogManager = systemLogManager
         )
     }
 

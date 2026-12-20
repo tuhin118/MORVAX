@@ -137,6 +137,18 @@ enum class SystemLogEventCode(
         defaultSeverity = SystemLogSeverity.ERROR,
         staticDescription = "All configured API key slots failed for the request."
     ),
+    AI_PROVIDER_SELECTED(
+        code = "AI_PROVIDER_SELECTED",
+        category = SystemLogCategory.AI_PROVIDER,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Active AI provider selection updated."
+    ),
+    AI_PROVIDER_UNAVAILABLE(
+        code = "AI_PROVIDER_UNAVAILABLE",
+        category = SystemLogCategory.AI_PROVIDER,
+        defaultSeverity = SystemLogSeverity.WARN,
+        staticDescription = "Requested AI provider adapter is not implemented or incompatible."
+    ),
     AI_CONFIG_UPDATED(
         code = "AI_CONFIG_UPDATED",
         category = SystemLogCategory.AI_PROVIDER,
@@ -216,6 +228,8 @@ enum class LogMetadataKey(val keyName: String) {
     MODEL_ID("model_id"),
     KEY_SLOT("key_slot"),
     ATTEMPT_COUNT("attempt_count"),
+    SLOTS_INSPECTED("slots_inspected"),
+    ADAPTER_STATUS("adapter_status"),
     HTTP_STATUS("http_status"),
     ERROR_TYPE("error_type"),
     INTENT_TYPE("intent_type"),
