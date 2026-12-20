@@ -53,7 +53,8 @@ class GeminiProviderAdapter(
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.INVALID_MODEL_FORMAT,
-                    userMessage = "Invalid Gemini model ID format."
+                    userMessage = "Invalid Gemini model ID format.",
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -62,7 +63,8 @@ class GeminiProviderAdapter(
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
-                    userMessage = "Cannot send an empty message list to Gemini."
+                    userMessage = "Cannot send an empty message list to Gemini.",
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -72,17 +74,18 @@ class GeminiProviderAdapter(
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
-                    userMessage = "A non-empty user message is required."
+                    userMessage = "A non-empty user message is required.",
+                    networkRequestDispatched = false
                 )
             )
         }
 
-        // Enforce strict 4,000-character limit on the latest USER message without silent truncation.
         if (latestUserMessage.content.length > AiBounds.MAX_USER_INPUT_CHARS) {
             return AiResult.Failure(
                 AiError(
                     type = AiErrorType.INVALID_REQUEST,
-                    userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit."
+                    userMessage = "User message exceeds the ${AiBounds.MAX_USER_INPUT_CHARS} character limit.",
+                    networkRequestDispatched = false
                 )
             )
         }
@@ -98,7 +101,8 @@ class GeminiProviderAdapter(
         } ?: return AiResult.Failure(
             AiError(
                 type = AiErrorType.INVALID_REQUEST,
-                userMessage = "Failed to build structured Gemini request payload."
+                userMessage = "Failed to build structured Gemini request payload.",
+                networkRequestDispatched = false
             )
         )
 
@@ -131,7 +135,8 @@ class GeminiProviderAdapter(
                 AiResult.Failure(
                     AiError(
                         type = outcome.errorType,
-                        userMessage = outcome.userMessage
+                        userMessage = outcome.userMessage,
+                        networkRequestDispatched = outcome.networkRequestDispatched
                     )
                 )
             }
@@ -257,7 +262,6 @@ class GeminiProviderAdapter(
             )
         }
 
-        // Reject truncated responses at MAX_TOKENS so incomplete/partial JSON is never accepted.
         if (finishUpper == FINISH_REASON_MAX_TOKENS) {
             return AiResult.Failure(
                 AiError(
@@ -363,15 +367,25 @@ class GeminiProviderAdapter(
             403 -> {
                 when {
                     reasons.any { it in KEY_RESTRICTION_REASONS } ||
-                        "API_KEY_SERVICE_BLOCKED" in msgUpper ||
                         "API_KEY_ANDROID_APP_BLOCKED" in msgUpper ||
-                        "HAS NOT BEEN USED" in msgUpper ||
-                        "IS DISABLED" in msgUpper ||
+                        "API_KEY_HTTP_REFERRER_BLOCKED" in msgUpper ||
+                        "API_KEY_IP_ADDRESS_BLOCKED" in msgUpper ||
+                        "API_KEY_SERVICE_BLOCKED" in msgUpper ||
                         "RESTRICT" in msgUpper -> {
                         AiError(
                             type = AiErrorType.API_KEY_RESTRICTED,
                             httpStatusCode = statusCode,
-                            userMessage = "API key restriction (403): Key is restricted for this app or Gemini API is not enabled."
+                            userMessage = "API key restriction (403): Key is restricted for this app or API."
+                        )
+                    }
+                    "SERVICE_DISABLED" in reasons ||
+                        "SERVICE_DISABLED" in msgUpper ||
+                        "HAS NOT BEEN USED" in msgUpper ||
+                        "IS DISABLED" in msgUpper -> {
+                        AiError(
+                            type = AiErrorType.PROJECT_PERMISSION_DENIED,
+                            httpStatusCode = statusCode,
+                            userMessage = "Project permission error (403): Gemini API is not enabled on this key's project."
                         )
                     }
                     "API_KEY_INVALID" in reasons -> {
