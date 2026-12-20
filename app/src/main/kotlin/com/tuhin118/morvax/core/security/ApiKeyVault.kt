@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.tuhin118.morvax.ai.model.ApiKeySlot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -19,6 +20,7 @@ import java.security.KeyStoreException
 import java.security.ProviderException
 import java.security.UnrecoverableEntryException
 import java.security.UnrecoverableKeyException
+import java.util.Locale
 import javax.crypto.AEADBadTagException
 import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
@@ -57,9 +59,9 @@ sealed interface VaultSaveResult {
 
 sealed interface VaultRetrieveResult {
     /**
-     * Contains the decrypted credential strictly for ephemeral runtime HTTP header usage
-     * (e.g., `x-goog-api-key`). Caller must NEVER store this value in UI state, SQLite,
-     * conversation history, error messages, or logs.
+     * Contains the decrypted credential strictly for ephemeral runtime HTTP header usage.
+     * Caller must NEVER store this value in UI state, SQLite, conversation history,
+     * error messages, or logs.
      */
     data class Success(val apiKey: String) : VaultRetrieveResult
     data object Missing : VaultRetrieveResult
@@ -84,6 +86,70 @@ class ApiKeyVault(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(VAULT_PREFS_NAME, Context.MODE_PRIVATE)
     private val vaultMutex = Mutex()
+
+    suspend fun saveProviderKey(
+        providerId: String,
+        slot: ApiKeySlot,
+        rawApiKey: String
+    ): VaultSaveResult {
+        val slotKey = resolveSlotKey(providerId, slot)
+            ?: return VaultSaveResult.Failure(
+                error = VaultError.INVALID_INPUT,
+                previousKeyPreserved = true,
+                userMessage = "Invalid provider identifier."
+            )
+        return saveApiKey(slotKey = slotKey, rawApiKey = rawApiKey)
+    }
+
+    suspend fun retrieveProviderKey(
+        providerId: String,
+        slot: ApiKeySlot
+    ): VaultRetrieveResult {
+        val slotKey = resolveSlotKey(providerId, slot)
+            ?: return VaultRetrieveResult.Failure(
+                error = VaultError.INVALID_INPUT,
+                entryCleared = false,
+                userMessage = "Invalid provider identifier."
+            )
+        return retrieveApiKey(slotKey = slotKey)
+    }
+
+    suspend fun getProviderKeyStatus(
+        providerId: String,
+        slot: ApiKeySlot
+    ): VaultKeyStatus {
+        val slotKey = resolveSlotKey(providerId, slot) ?: return VaultKeyStatus.MISSING
+        return getKeyStatus(slotKey = slotKey)
+    }
+
+    suspend fun getAllProviderKeyStatuses(
+        providerId: String
+    ): Map<ApiKeySlot, VaultKeyStatus> = withContext(Dispatchers.IO) {
+        vaultMutex.withLock {
+            val result = linkedMapOf<ApiKeySlot, VaultKeyStatus>()
+            for (slot in ApiKeySlot.entries) {
+                val slotKey = resolveSlotKey(providerId, slot)
+                result[slot] = if (slotKey == null) {
+                    VaultKeyStatus.MISSING
+                } else {
+                    inspectSlotStatusLocked(slotKey)
+                }
+            }
+            result
+        }
+    }
+
+    suspend fun clearProviderKey(
+        providerId: String,
+        slot: ApiKeySlot
+    ): VaultClearResult {
+        val slotKey = resolveSlotKey(providerId, slot)
+            ?: return VaultClearResult.Failure(
+                error = VaultError.INVALID_INPUT,
+                userMessage = "Invalid provider identifier."
+            )
+        return clearApiKey(slotKey = slotKey)
+    }
 
     suspend fun saveGeminiApiKey(rawApiKey: String): VaultSaveResult {
         return saveApiKey(slotKey = SLOT_GEMINI, rawApiKey = rawApiKey)
@@ -163,8 +229,6 @@ class ApiKeyVault(context: Context) {
                     return@withLock VaultSaveResult.Success
                 }
 
-                // commit() failed: SharedPreferences in-memory map may differ from disk.
-                // Attempt rollback to restore alignment between memory and disk.
                 val rolledBack = rollbackEntry(slotKey, previousEntry)
                 if (rolledBack) {
                     VaultSaveResult.Failure(
@@ -200,15 +264,13 @@ class ApiKeyVault(context: Context) {
                     return@withLock VaultRetrieveResult.Missing
                 }
 
+                // Preserve corrupted ciphertext until the user explicitly confirms Clear in Settings.
                 val decoded = decodeSerializedPayload(stored)
-                if (decoded == null) {
-                    val cleared = safeRemoveCorruptedEntry(slotKey)
-                    return@withLock VaultRetrieveResult.Failure(
+                    ?: return@withLock VaultRetrieveResult.Failure(
                         error = VaultError.VAULT_KEY_CORRUPTED,
-                        entryCleared = cleared,
-                        userMessage = "Stored API key data is corrupted; please save your key again."
+                        entryCleared = false,
+                        userMessage = "Stored API key data is corrupted; encrypted entry preserved until you clear it in Settings."
                     )
-                }
 
                 decryptPayload(slotKey, decoded.iv, decoded.cipherText)
             }
@@ -217,30 +279,7 @@ class ApiKeyVault(context: Context) {
     suspend fun getKeyStatus(slotKey: String): VaultKeyStatus =
         withContext(Dispatchers.IO) {
             vaultMutex.withLock {
-                // Status check must NEVER delete or modify any stored credential.
-                val stored = when (val read = readEntrySafely(slotKey)) {
-                    is ReadEntryResult.Success -> read.value
-                    is ReadEntryResult.Failure -> {
-                        return@withLock when (read.error) {
-                            VaultError.VAULT_KEY_CORRUPTED -> VaultKeyStatus.CORRUPTED
-                            VaultError.VAULT_KEY_UNRECOVERABLE -> VaultKeyStatus.UNRECOVERABLE
-                            VaultError.STORAGE_STATE_UNCERTAIN -> VaultKeyStatus.STORAGE_UNCERTAIN
-                            else -> VaultKeyStatus.TEMPORARY_UNAVAILABLE
-                        }
-                    }
-                }
-
-                if (stored.isNullOrEmpty()) {
-                    return@withLock VaultKeyStatus.MISSING
-                }
-
-                val decoded = decodeSerializedPayload(stored) ?: return@withLock VaultKeyStatus.CORRUPTED
-
-                verifyMasterKeyAndPayloadUsability(
-                    slotKey = slotKey,
-                    iv = decoded.iv,
-                    cipherText = decoded.cipherText
-                )
+                inspectSlotStatusLocked(slotKey)
             }
         }
 
@@ -280,6 +319,32 @@ class ApiKeyVault(context: Context) {
                 }
             }
         }
+
+    private fun inspectSlotStatusLocked(slotKey: String): VaultKeyStatus {
+        val stored = when (val read = readEntrySafely(slotKey)) {
+            is ReadEntryResult.Success -> read.value
+            is ReadEntryResult.Failure -> {
+                return when (read.error) {
+                    VaultError.VAULT_KEY_CORRUPTED -> VaultKeyStatus.CORRUPTED
+                    VaultError.VAULT_KEY_UNRECOVERABLE -> VaultKeyStatus.UNRECOVERABLE
+                    VaultError.STORAGE_STATE_UNCERTAIN -> VaultKeyStatus.STORAGE_UNCERTAIN
+                    else -> VaultKeyStatus.TEMPORARY_UNAVAILABLE
+                }
+            }
+        }
+
+        if (stored.isNullOrEmpty()) {
+            return VaultKeyStatus.MISSING
+        }
+
+        val decoded = decodeSerializedPayload(stored) ?: return VaultKeyStatus.CORRUPTED
+
+        return verifyMasterKeyAndPayloadUsability(
+            slotKey = slotKey,
+            iv = decoded.iv,
+            cipherText = decoded.cipherText
+        )
+    }
 
     private fun verifyMasterKeyAndPayloadUsability(
         slotKey: String,
@@ -323,8 +388,6 @@ class ApiKeyVault(context: Context) {
         } catch (_: IllegalBlockSizeException) {
             VaultKeyStatus.CORRUPTED
         } catch (_: InvalidKeyException) {
-            // Generic InvalidKeyException without KeyPermanentlyInvalidatedException:
-            // Do not mark permanently unrecoverable or alter stored entry.
             VaultKeyStatus.TEMPORARY_UNAVAILABLE
         } catch (_: IOException) {
             VaultKeyStatus.TEMPORARY_UNAVAILABLE
@@ -387,7 +450,7 @@ class ApiKeyVault(context: Context) {
             }
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                userMessage = "Existing vault master key is permanently invalidated; clear the stored entry and save your key again."
+                userMessage = "Existing vault master key is permanently invalidated; clear stored entries and save your key again."
             )
         } catch (_: UnrecoverableKeyException) {
             if (allowMasterKeyReplacement) {
@@ -395,7 +458,7 @@ class ApiKeyVault(context: Context) {
             }
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                userMessage = "Keystore master key is unrecoverable; clear the stored entry and try again."
+                userMessage = "Keystore master key is unrecoverable; clear stored entries and try again."
             )
         } catch (_: UnrecoverableEntryException) {
             if (allowMasterKeyReplacement) {
@@ -403,10 +466,9 @@ class ApiKeyVault(context: Context) {
             }
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                userMessage = "Keystore entry is unrecoverable; clear the stored entry and try again."
+                userMessage = "Keystore entry is unrecoverable; clear stored entries and try again."
             )
         } catch (_: InvalidKeyException) {
-            // Generic InvalidKeyException is not treated as permanent invalidation.
             EncryptOutcome.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 userMessage = "Encryption key is temporarily unavailable; existing data is intact, please try again later."
@@ -457,25 +519,19 @@ class ApiKeyVault(context: Context) {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (!keyStore.containsAlias(MASTER_KEY_ALIAS)) {
-                // Missing master key alias is UNRECOVERABLE (not generic CORRUPTED).
-                // Only clear the requested slot; other slots remain untouched.
-                val cleared = safeRemoveCorruptedEntry(slotKey)
                 return VaultRetrieveResult.Failure(
                     error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                    entryCleared = cleared,
-                    userMessage = "Vault master key is missing; stored entry for this provider is unrecoverable, please save your API key again."
+                    entryCleared = false,
+                    userMessage = "Vault master key is missing; stored encrypted entries cannot be recovered unless cleared and re-saved."
                 )
             }
 
             val key = keyStore.getKey(MASTER_KEY_ALIAS, null) as? SecretKey
-            if (key == null) {
-                val cleared = safeRemoveCorruptedEntry(slotKey)
-                return VaultRetrieveResult.Failure(
+                ?: return VaultRetrieveResult.Failure(
                     error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                    entryCleared = cleared,
-                    userMessage = "Vault master key reference could not be obtained; please save your API key again."
+                    entryCleared = false,
+                    userMessage = "Vault master key reference could not be obtained; stored entry preserved."
                 )
-            }
 
             val cipher = Cipher.getInstance(TRANSFORMATION)
             val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
@@ -486,86 +542,75 @@ class ApiKeyVault(context: Context) {
             val decrypted = String(decryptedBytes, Charsets.UTF_8)
 
             if (!isValidCredentialFormat(decrypted)) {
-                val cleared = safeRemoveCorruptedEntry(slotKey)
                 return VaultRetrieveResult.Failure(
                     error = VaultError.VAULT_KEY_CORRUPTED,
-                    entryCleared = cleared,
-                    userMessage = "Stored API key format is invalid; please save your key again."
+                    entryCleared = false,
+                    userMessage = "Stored API key format is invalid; encrypted entry preserved until cleared in Settings."
                 )
             }
             VaultRetrieveResult.Success(decrypted)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: AEADBadTagException) {
-            val cleared = safeRemoveCorruptedEntry(slotKey)
+            // Never auto-delete corrupted ciphertext; user must confirm Clear in Settings.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_CORRUPTED,
-                entryCleared = cleared,
-                userMessage = "Stored API key data is corrupted (AEAD mismatch); please save your key again."
+                entryCleared = false,
+                userMessage = "Stored API key data is corrupted (AEAD mismatch); entry preserved until cleared in Settings."
             )
         } catch (_: KeyPermanentlyInvalidatedException) {
-            // Confirmed permanent key invalidation: clear only the requested slot entry.
-            val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                entryCleared = cleared,
-                userMessage = "Key permanently invalidated due to device security changes; please save your key again."
+                entryCleared = false,
+                userMessage = "Vault master key permanently invalidated due to device security changes; stored entries preserved."
             )
         } catch (_: UnrecoverableKeyException) {
-            val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                entryCleared = cleared,
-                userMessage = "Stored key is unrecoverable; please save your API key again."
+                entryCleared = false,
+                userMessage = "Vault master key is unrecoverable; stored entries preserved."
             )
         } catch (_: UnrecoverableEntryException) {
-            val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_UNRECOVERABLE,
-                entryCleared = cleared,
-                userMessage = "Stored key entry is unrecoverable; please save your API key again."
+                entryCleared = false,
+                userMessage = "Vault master key entry is unrecoverable; stored entries preserved."
             )
         } catch (_: InvalidKeyException) {
-            // Generic InvalidKeyException (not KeyPermanentlyInvalidatedException):
-            // Treated as temporary/uncertain; do NOT delete stored encrypted credential.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
                 userMessage = "Keystore key is temporarily unavailable; stored key remains intact."
             )
         } catch (_: IOException) {
-            // Temporary Keystore I/O failure: do NOT delete stored encrypted credential.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
-                userMessage = "Android Keystore I/O is temporarily unavailable; stored key remains intact, please try again later."
+                userMessage = "Android Keystore I/O is temporarily unavailable; stored key remains intact."
             )
         } catch (_: SecurityException) {
-            // Temporary Keystore permission/security failure: do NOT delete stored encrypted credential.
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
                 userMessage = "Android Keystore access is temporarily restricted; stored key remains intact."
             )
         } catch (_: BadPaddingException) {
-            val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_CORRUPTED,
-                entryCleared = cleared,
-                userMessage = "Failed to decrypt stored API key; please save your key again."
+                entryCleared = false,
+                userMessage = "Stored API key ciphertext is corrupted; entry preserved until cleared in Settings."
             )
         } catch (_: IllegalBlockSizeException) {
-            val cleared = safeRemoveCorruptedEntry(slotKey)
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_KEY_CORRUPTED,
-                entryCleared = cleared,
-                userMessage = "Stored API key block data is corrupted; please save your key again."
+                entryCleared = false,
+                userMessage = "Stored API key block data is corrupted; entry preserved until cleared in Settings."
             )
         } catch (_: KeyStoreException) {
             VaultRetrieveResult.Failure(
                 error = VaultError.VAULT_TEMPORARY_UNAVAILABLE,
                 entryCleared = false,
-                userMessage = "Android Keystore is temporarily unavailable; stored key remains intact, please try again later."
+                userMessage = "Android Keystore is temporarily unavailable; stored key remains intact."
             )
         } catch (_: ProviderException) {
             VaultRetrieveResult.Failure(
@@ -737,10 +782,6 @@ class ApiKeyVault(context: Context) {
         }
     }
 
-    private fun safeRemoveCorruptedEntry(slotKey: String): Boolean {
-        return commitRemoveSafely(slotKey)
-    }
-
     private fun safeDeleteMasterKeyAlias() {
         try {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -748,11 +789,11 @@ class ApiKeyVault(context: Context) {
                 keyStore.deleteEntry(MASTER_KEY_ALIAS)
             }
         } catch (_: IOException) {
-            // Best-effort cleanup; never allow cleanup exceptions to escape.
-        } catch (_: SecurityException) {
-            // Best-effort cleanup; never allow cleanup exceptions to escape.
-        } catch (_: KeyStoreException) {
             // Best-effort cleanup when vault has no remaining encrypted entries.
+        } catch (_: SecurityException) {
+            // Best-effort cleanup.
+        } catch (_: KeyStoreException) {
+            // Best-effort cleanup.
         } catch (_: GeneralSecurityException) {
             // Best-effort cleanup.
         } catch (_: RuntimeException) {
@@ -842,6 +883,16 @@ class ApiKeyVault(context: Context) {
         private const val MAX_BASE64_PAYLOAD_LENGTH =
             ((MAX_RAW_PAYLOAD_BYTES + 2) / 3) * 4
 
+        private val PROVIDER_ID_REGEX = Regex("^[A-Z0-9_]{2,32}$")
         const val SLOT_GEMINI = "provider_key_gemini"
+
+        fun resolveSlotKey(providerId: String, slot: ApiKeySlot): String? {
+            val normalized = providerId.trim().uppercase(Locale.US)
+            if (!PROVIDER_ID_REGEX.matches(normalized)) return null
+            if (normalized == "GEMINI" && slot == ApiKeySlot.PRIMARY) {
+                return SLOT_GEMINI
+            }
+            return "provider_key_${normalized.lowercase(Locale.US)}_${slot.keySuffix}"
+        }
     }
 }
