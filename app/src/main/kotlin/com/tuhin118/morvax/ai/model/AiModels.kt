@@ -3,6 +3,8 @@ package com.tuhin118.morvax.ai.model
 import com.tuhin118.morvax.core.security.ApiKeyVault
 
 object AiBounds {
+    const val SUPPORTED_PROTOCOL_VERSION = 1
+
     const val MAX_USER_INPUT_CHARS = 4_000
     const val MAX_CONTEXT_MESSAGES = 12
     const val MAX_CONTEXT_TOTAL_CHARS = 12_000
@@ -22,6 +24,7 @@ object AiBounds {
     const val DEFAULT_MAX_OUTPUT_TOKENS = 1024
 
     val MODEL_ID_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$")
+    val PROVIDER_ID_REGEX = Regex("^[A-Z0-9_]{2,32}$")
 }
 
 enum class AiProviderId(
@@ -36,32 +39,32 @@ enum class AiProviderId(
     ),
     OPENAI(
         displayName = "OpenAI",
-        vaultSlotKey = "provider_key_openai",
+        vaultSlotKey = "provider_key_openai_primary",
         defaultModelId = "gpt-4o-mini"
     ),
     CLAUDE(
         displayName = "Anthropic Claude",
-        vaultSlotKey = "provider_key_claude",
+        vaultSlotKey = "provider_key_claude_primary",
         defaultModelId = "claude-3-5-haiku-latest"
     ),
     DEEPSEEK(
         displayName = "DeepSeek",
-        vaultSlotKey = "provider_key_deepseek",
+        vaultSlotKey = "provider_key_deepseek_primary",
         defaultModelId = "deepseek-chat"
     ),
     GROQ(
         displayName = "Groq",
-        vaultSlotKey = "provider_key_groq",
+        vaultSlotKey = "provider_key_groq_primary",
         defaultModelId = "llama-3.1-8b-instant"
     ),
     MISTRAL(
         displayName = "Mistral",
-        vaultSlotKey = "provider_key_mistral",
+        vaultSlotKey = "provider_key_mistral_primary",
         defaultModelId = "mistral-small-latest"
     ),
     CUSTOM_OPENAI(
         displayName = "Custom OpenAI-Compatible",
-        vaultSlotKey = "provider_key_custom_openai",
+        vaultSlotKey = "provider_key_custom_openai_primary",
         defaultModelId = "custom-model"
     )
 }
@@ -97,7 +100,9 @@ data class AiProviderConfig(
     val modelId: String = AiProviderId.GEMINI.defaultModelId,
     val connectTimeoutMs: Int = AiBounds.DEFAULT_CONNECT_TIMEOUT_MS,
     val readTimeoutMs: Int = AiBounds.DEFAULT_READ_TIMEOUT_MS,
-    val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS
+    val maxOutputTokens: Int = AiBounds.DEFAULT_MAX_OUTPUT_TOKENS,
+    val providerIdKey: String = activeProviderId.name,
+    val customEndpointUrl: String? = null
 )
 
 data class AiTokenUsage(
@@ -111,7 +116,9 @@ data class AiUnifiedResponse(
     val modelId: String,
     val rawText: String,
     val finishReason: String?,
-    val usage: AiTokenUsage? = null
+    val usage: AiTokenUsage? = null,
+    val usedSlot: ApiKeySlot? = null,
+    val fallbackSummary: FallbackExecutionSummary? = null
 )
 
 enum class AiErrorType {
@@ -126,6 +133,7 @@ enum class AiErrorType {
     INVALID_API_KEY,
     UNAUTHENTICATED,
     API_KEY_RESTRICTED,
+    PROJECT_PERMISSION_DENIED,
     PERMISSION_DENIED,
     UNSUPPORTED_MODEL,
     RATE_LIMIT,
@@ -144,7 +152,8 @@ enum class AiErrorType {
 data class AiError(
     val type: AiErrorType,
     val httpStatusCode: Int? = null,
-    val userMessage: String
+    val userMessage: String,
+    val fallbackSummary: FallbackExecutionSummary? = null
 )
 
 sealed interface AiResult {
