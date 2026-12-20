@@ -41,18 +41,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.tuhin118.morvax.ai.model.AdapterImplementationStatus
 import com.tuhin118.morvax.ai.model.AiBounds
+import com.tuhin118.morvax.ai.model.ApiKeySlot
+import com.tuhin118.morvax.ai.model.KeySlotOutcome
+import com.tuhin118.morvax.ai.model.KeySlotStatusSnapshot
+import com.tuhin118.morvax.ai.model.OverallProviderAvailability
+import com.tuhin118.morvax.ai.model.ProviderDescriptor
+import com.tuhin118.morvax.ai.model.ProviderVaultHealth
 import com.tuhin118.morvax.core.security.VaultKeyStatus
+import com.tuhin118.morvax.core.state.ConnectionMode
 import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
 import com.tuhin118.morvax.core.state.PerformanceProfile
 import com.tuhin118.morvax.core.state.ReducedMotionSetting
+import com.tuhin118.morvax.core.state.SlotFeedbackUi
 import com.tuhin118.morvax.data.model.MemoryCategory
 import com.tuhin118.morvax.data.model.MemoryEntry
 import com.tuhin118.morvax.ui.components.DarkGlassCard
@@ -75,24 +85,15 @@ fun MorvaxSettingsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val canMutate = !uiState.isOperationActive
     val providerState = uiState.activeAiProvider
+    val snapshot = providerState.activeProviderSnapshot
 
-    // Ephemeral local draft for API Key only; never persisted in ViewModel or UI State.
-    var apiKeyDraft by remember { mutableStateOf("") }
-    var showApiKeyText by remember { mutableStateOf(false) }
-    var confirmClearApiKey by remember { mutableStateOf(false) }
+    var pendingClearSlot by remember { mutableStateOf<ApiKeySlot?>(null) }
 
     var modelIdDraft by remember { mutableStateOf(providerState.modelId) }
     var connectTimeoutDraft by remember { mutableStateOf(providerState.connectTimeoutMs.toString()) }
     var readTimeoutDraft by remember { mutableStateOf(providerState.readTimeoutMs.toString()) }
     var maxTokensDraft by remember { mutableStateOf(providerState.maxOutputTokens.toString()) }
     var localConfigInputError by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(providerState.apiKeySaveSuccessCounter) {
-        if (providerState.apiKeySaveSuccessCounter > 0L) {
-            apiKeyDraft = ""
-            showApiKeyText = false
-        }
-    }
 
     LaunchedEffect(
         providerState.modelId,
@@ -148,133 +149,135 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 1. AI PROVIDER CONFIGURATION Section
-            SectionLabel("AI PROVIDER CONFIGURATION")
+            // 1. Dynamic Provider Registry Section
+            SectionLabel("AI PROVIDER REGISTRY")
             Spacer(modifier = Modifier.height(6.dp))
             DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "Provider: ${providerState.providerDisplayName}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colors.textPrimary
-                            )
-                            Text(
-                                text = providerState.keyStatusDetail,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when (providerState.keyStatus) {
-                                    VaultKeyStatus.PRESENT -> colors.neonGreen
-                                    VaultKeyStatus.MISSING -> colors.warningAmber
-                                    else -> colors.errorRed
-                                }
-                            )
-                        }
-                        Text(
-                            text = providerState.keyStatusLabel.uppercase(),
-                            style = MorvaxTelemetryLabelStyle,
-                            color = when (providerState.keyStatus) {
-                                VaultKeyStatus.PRESENT -> colors.neonGreen
-                                VaultKeyStatus.MISSING -> colors.warningAmber
-                                else -> colors.errorRed
-                            }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = apiKeyDraft,
-                        onValueChange = { apiKeyDraft = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !providerState.isKeyOperationInProgress,
-                        singleLine = true,
-                        label = { Text("Gemini API Key", color = colors.textSecondary) },
-                        placeholder = {
-                            Text(
-                                text = if (providerState.hasUsableKey) {
-                                    "Key Saved (enter new key to replace)"
-                                } else {
-                                    "Enter Gemini API key"
-                                },
-                                color = colors.textSecondary
-                            )
-                        },
-                        visualTransformation = if (showApiKeyText) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            TextButton(onClick = { showApiKeyText = !showApiKeyText }) {
-                                Text(
-                                    text = if (showApiKeyText) "Hide" else "Show",
-                                    color = colors.neonGreen
-                                )
-                            }
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = colors.neonGreen,
-                            unfocusedBorderColor = colors.borderDim,
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary
-                        )
+                    Text(
+                        text = "Active Provider: ${providerState.providerDisplayName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
                     )
-
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = { onEvent(MorvaxControlEvent.SaveApiKey(apiKeyDraft)) },
-                            enabled = apiKeyDraft.isNotBlank() && !providerState.isKeyOperationInProgress,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.neonGreen,
-                                contentColor = colors.deepBackground
-                            )
-                        ) {
-                            Text(
-                                if (providerState.isKeyOperationInProgress) "Saving..." else "Save API Key"
-                            )
-                        }
-
-                        val canClearKey = providerState.keyStatus != VaultKeyStatus.MISSING &&
-                            !providerState.isKeyOperationInProgress
-                        OutlinedButton(
-                            onClick = { confirmClearApiKey = true },
-                            enabled = canClearKey,
-                            modifier = Modifier.weight(1f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (canClearKey) colors.errorRed else colors.borderDim
-                            )
-                        ) {
-                            Text(
-                                text = "Clear API Key",
-                                color = if (canClearKey) colors.errorRed else colors.textSecondary
-                            )
-                        }
-                    }
-
-                    providerState.vaultFeedbackMessage?.let { msg ->
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (providerState.vaultFeedbackIsError) colors.errorRed else colors.neonGreen
+                    providerState.providerDescriptors.forEach { descriptor ->
+                        val isActive = descriptor.providerId == providerState.providerIdKey
+                        ProviderRegistryRow(
+                            descriptor = descriptor,
+                            isActive = isActive,
+                            enabled = !providerState.isConfigOperationInProgress,
+                            onSelect = {
+                                onEvent(MorvaxControlEvent.SelectActiveProvider(descriptor.providerId))
+                            }
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 2. Provider Availability Breakdown Section
+            SectionLabel("PROVIDER AVAILABILITY (${providerState.providerIdKey})")
+            Spacer(modifier = Modifier.height(6.dp))
+            DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    val availability = snapshot?.availability
+                    val adapterText = when (availability?.adapterStatus) {
+                        AdapterImplementationStatus.IMPLEMENTED_COMPATIBLE -> "Implemented (Compatible)"
+                        AdapterImplementationStatus.INCOMPATIBLE_ADAPTER -> "Incompatible Adapter"
+                        AdapterImplementationStatus.NOT_IMPLEMENTED -> "Not Implemented"
+                        null -> "Checking..."
+                    }
+                    val vaultHealthText = when (availability?.vaultHealth) {
+                        ProviderVaultHealth.HAS_PRESENT_KEY -> "Present (Ready)"
+                        ProviderVaultHealth.ALL_SLOTS_MISSING -> "All Slots Missing"
+                        ProviderVaultHealth.MASTER_KEY_UNRECOVERABLE -> "Master Key Unrecoverable"
+                        ProviderVaultHealth.ALL_CONFIGURED_CORRUPTED -> "Configured Slots Corrupted"
+                        ProviderVaultHealth.TEMPORARY_UNAVAILABLE -> "Temporarily Unavailable"
+                        null -> providerState.keyStatusLabel
+                    }
+                    val connText = when (availability?.connectivityStatus ?: uiState.connectionMode) {
+                        ConnectionMode.ONLINE -> "ONLINE (Validated)"
+                        ConnectionMode.DEGRADED -> "DEGRADED (No Internet)"
+                        ConnectionMode.OFFLINE -> "OFFLINE"
+                    }
+                    val overallText = when (availability?.overallAvailability) {
+                        OverallProviderAvailability.READY -> "READY"
+                        OverallProviderAvailability.UNAVAILABLE_NOT_IMPLEMENTED -> "UNAVAILABLE (Not Implemented)"
+                        OverallProviderAvailability.UNAVAILABLE_INCOMPATIBLE_ADAPTER -> "UNAVAILABLE (Incompatible Adapter)"
+                        OverallProviderAvailability.UNAVAILABLE_NO_KEYS -> "UNAVAILABLE (No Keys Saved)"
+                        OverallProviderAvailability.UNAVAILABLE_VAULT_ERROR -> "UNAVAILABLE (Vault Error)"
+                        OverallProviderAvailability.UNAVAILABLE_OFFLINE_OR_DEGRADED -> "UNAVAILABLE (Offline / Degraded)"
+                        null -> "CHECKING"
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    AvailabilityRow("Adapter Status", adapterText, availability?.adapterStatus == AdapterImplementationStatus.IMPLEMENTED_COMPATIBLE)
+                    AvailabilityRow("Vault Health", vaultHealthText, availability?.vaultHealth == ProviderVaultHealth.HAS_PRESENT_KEY)
+                    AvailabilityRow("Connectivity", connText, (availability?.connectivityStatus ?: uiState.connectionMode) == ConnectionMode.ONLINE)
+                    AvailabilityRow("Overall Availability", overallText, availability?.overallAvailability == OverallProviderAvailability.READY)
 
-                    // Model ID Config
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Last Active Slot: ${snapshot?.lastActiveSlot?.displayLabel ?: "None"} | Last Outcome: ${snapshot?.lastRequestOutcome?.name ?: "No request yet"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 3. Three-Key API Management Section (Primary, Backup 1, Backup 2)
+            SectionLabel("THREE-KEY API MANAGEMENT (${providerState.providerDisplayName.uppercase()})")
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Requests try Primary first and automatically rotate to Backup 1 or Backup 2 on eligible 401/429/key-restriction failures. Keys are encrypted via Android Keystore.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            val slotSnapshots = mapOf(
+                ApiKeySlot.PRIMARY to (snapshot?.primaryStatus ?: KeySlotStatusSnapshot(ApiKeySlot.PRIMARY)),
+                ApiKeySlot.BACKUP_1 to (snapshot?.backup1Status ?: KeySlotStatusSnapshot(ApiKeySlot.BACKUP_1)),
+                ApiKeySlot.BACKUP_2 to (snapshot?.backup2Status ?: KeySlotStatusSnapshot(ApiKeySlot.BACKUP_2))
+            )
+
+            ApiKeySlot.entries.forEach { slot ->
+                val slotSnap = slotSnapshots[slot] ?: KeySlotStatusSnapshot(slot)
+                ApiKeySlotCard(
+                    providerIdKey = providerState.providerIdKey,
+                    slot = slot,
+                    slotSnapshot = slotSnap,
+                    isLastActiveSlot = snapshot?.lastActiveSlot == slot,
+                    isAnyKeyOpRunning = providerState.isKeyOperationInProgress,
+                    saveSuccessCounter = providerState.slotSaveSuccessCounters[slot] ?: 0L,
+                    feedback = providerState.slotFeedbackMessages[slot],
+                    onSaveKey = { rawKey ->
+                        onEvent(
+                            MorvaxControlEvent.SaveProviderApiKey(
+                                providerIdKey = providerState.providerIdKey,
+                                slot = slot,
+                                rawApiKey = rawKey
+                            )
+                        )
+                    },
+                    onRequestClear = {
+                        pendingClearSlot = slot
+                    }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // 4. Model & Request Configuration Section
+            SectionLabel("MODEL & REQUEST CONFIGURATION")
+            Spacer(modifier = Modifier.height(6.dp))
+            DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp)) {
                     OutlinedTextField(
                         value = modelIdDraft,
                         onValueChange = {
@@ -284,7 +287,7 @@ fun MorvaxSettingsSheet(
                         modifier = Modifier.fillMaxWidth(),
                         enabled = !providerState.isConfigOperationInProgress,
                         singleLine = true,
-                        label = { Text("Gemini Model ID", color = colors.textSecondary) },
+                        label = { Text("Model ID (${providerState.providerIdKey})", color = colors.textSecondary) },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = colors.neonGreen,
                             unfocusedBorderColor = colors.borderDim,
@@ -310,7 +313,6 @@ fun MorvaxSettingsSheet(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Timeouts Config
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -382,7 +384,6 @@ fun MorvaxSettingsSheet(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Max Output Tokens Config
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -446,7 +447,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 2. Performance Profile Section
+            // 5. Performance Profile Section
             SectionLabel("PERFORMANCE PROFILE")
             Spacer(modifier = Modifier.height(6.dp))
             PerformanceProfile.entries.forEach { profile ->
@@ -462,7 +463,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // 3. Reduced Motion Section
+            // 6. Reduced Motion Section
             SectionLabel("REDUCED MOTION & ACCESSIBILITY")
             Spacer(modifier = Modifier.height(6.dp))
             Row(
@@ -496,7 +497,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 4. Memory Control Center (Explicit Consent CRUD)
+            // 7. Memory Control Center (Explicit Consent CRUD)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -571,7 +572,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // 5. Local Data Controls
+            // 8. Local Data Controls
             SectionLabel("LOCAL DATA CONTROLS")
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -611,7 +612,7 @@ fun MorvaxSettingsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 6. Device Diagnostics & Phase 2 Capability Status
+            // 9. Device Diagnostics & Capability Status
             SectionLabel("DEVICE DIAGNOSTICS & CAPABILITY STATUS")
             Spacer(modifier = Modifier.height(6.dp))
             DarkGlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -622,40 +623,44 @@ fun MorvaxSettingsSheet(
                     Text("Package: ${d.packageName} • v${d.appVersion}", style = MorvaxTelemetryValueStyle, color = colors.textSecondary)
                     Text("RAM: ${d.availableRamMb} MB free / ${d.totalRamMb} MB total", style = MorvaxTelemetryValueStyle, color = colors.neonGreen)
                     Text("ConnectionMode: ${uiState.connectionMode.name} | PowerSave: ${d.isPowerSaveMode}", style = MorvaxTelemetryValueStyle, color = colors.textSecondary)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Active in Phase 2: Gemini AI & Intent Understanding. Inactive: Tools (Phase 3), Shizuku (Phase 4), Voice (Phase 5), Screen Intelligence (Phase 6).",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.textSecondary
-                    )
                 }
             }
         }
     }
 
-    if (confirmClearApiKey) {
+    pendingClearSlot?.let { targetSlot ->
         AlertDialog(
-            onDismissRequest = { confirmClearApiKey = false },
+            onDismissRequest = { pendingClearSlot = null },
             containerColor = colors.surfaceDark,
-            title = { Text("Clear Gemini API Key?", color = colors.textPrimary) },
+            title = {
+                Text(
+                    text = "Clear ${targetSlot.displayLabel} API Key?",
+                    color = colors.textPrimary
+                )
+            },
             text = {
                 Text(
-                    "This will remove the encrypted Gemini API key from Android Keystore storage on this device.",
+                    text = "This will permanently delete the encrypted ${targetSlot.displayLabel} credential for ${providerState.providerDisplayName} from Android Keystore storage. Other key slots remain untouched.",
                     color = colors.textSecondary
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onEvent(MorvaxControlEvent.ClearApiKey)
-                        confirmClearApiKey = false
+                        onEvent(
+                            MorvaxControlEvent.ClearProviderApiKey(
+                                providerIdKey = providerState.providerIdKey,
+                                slot = targetSlot
+                            )
+                        )
+                        pendingClearSlot = null
                     },
                     enabled = !providerState.isKeyOperationInProgress,
                     colors = ButtonDefaults.buttonColors(containerColor = colors.errorRed)
                 ) { Text("Clear Key", color = colors.textPrimary) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmClearApiKey = false }) {
+                TextButton(onClick = { pendingClearSlot = null }) {
                     Text("Cancel", color = colors.textSecondary)
                 }
             }
@@ -749,6 +754,258 @@ fun MorvaxSettingsSheet(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun ProviderRegistryRow(
+    descriptor: ProviderDescriptor,
+    isActive: Boolean,
+    enabled: Boolean,
+    onSelect: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    val borderColor = when {
+        isActive -> colors.neonGreen
+        descriptor.isImplemented -> colors.borderSubtle
+        else -> colors.borderDim
+    }
+    val statusText = if (descriptor.isImplemented) "Implemented" else "Not Implemented"
+    val statusColor = if (descriptor.isImplemented) colors.neonGreen else colors.textSecondary
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isActive) colors.glassUserSurface else colors.surfaceDark)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onSelect)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = descriptor.displayName,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (isActive) colors.neonGreen else colors.textPrimary
+            )
+            Text(
+                text = if (isActive) "Active Provider • $statusText" else statusText,
+                style = MaterialTheme.typography.labelSmall,
+                color = statusColor
+            )
+        }
+        Text(
+            text = if (isActive) "ACTIVE" else if (descriptor.isImplemented) "SELECT" else "LOCKED",
+            style = MorvaxTelemetryLabelStyle,
+            color = statusColor
+        )
+    }
+}
+
+@Composable
+private fun AvailabilityRow(
+    label: String,
+    value: String,
+    isPositive: Boolean
+) {
+    val colors = LocalMorvaxColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textSecondary
+        )
+        Text(
+            text = value,
+            style = MorvaxTelemetryValueStyle,
+            color = if (isPositive) colors.neonGreen else colors.warningAmber
+        )
+    }
+}
+
+@Composable
+private fun ApiKeySlotCard(
+    providerIdKey: String,
+    slot: ApiKeySlot,
+    slotSnapshot: KeySlotStatusSnapshot,
+    isLastActiveSlot: Boolean,
+    isAnyKeyOpRunning: Boolean,
+    saveSuccessCounter: Long,
+    feedback: SlotFeedbackUi?,
+    onSaveKey: (String) -> Unit,
+    onRequestClear: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+
+    // Transient local input state only; never stored in MorvaxWorkspaceUiState or StateFlow.
+    var slotDraft by remember(providerIdKey, slot) { mutableStateOf("") }
+    var showKeyText by remember(providerIdKey, slot) { mutableStateOf(false) }
+
+    // Clear input field ONLY when save succeeds for this specific slot.
+    LaunchedEffect(saveSuccessCounter) {
+        if (saveSuccessCounter > 0L) {
+            slotDraft = ""
+            showKeyText = false
+        }
+    }
+
+    val vaultStatus = slotSnapshot.vaultStatus
+    val statusColor: Color = when (vaultStatus) {
+        VaultKeyStatus.PRESENT -> colors.neonGreen
+        VaultKeyStatus.MISSING -> colors.warningAmber
+        VaultKeyStatus.TEMPORARY_UNAVAILABLE,
+        VaultKeyStatus.STORAGE_UNCERTAIN -> colors.warningAmber
+        VaultKeyStatus.CORRUPTED,
+        VaultKeyStatus.UNRECOVERABLE -> colors.errorRed
+    }
+
+    val canSave = slotDraft.isNotBlank() && !isAnyKeyOpRunning
+    val canClear = vaultStatus != VaultKeyStatus.MISSING && !isAnyKeyOpRunning
+
+    DarkGlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        borderColor = if (isLastActiveSlot) colors.neonGreen else colors.borderSubtle
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isLastActiveSlot) {
+                            "${slot.displayLabel.uppercase()} • LAST ACTIVE"
+                        } else {
+                            slot.displayLabel.uppercase()
+                        },
+                        style = MorvaxTelemetryLabelStyle,
+                        color = if (isLastActiveSlot) colors.neonGreen else colors.textPrimary
+                    )
+                    if (slotSnapshot.lastOutcome != KeySlotOutcome.UNTESTED) {
+                        Text(
+                            text = "Last Outcome: ${slotSnapshot.lastOutcome.name}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+                Text(
+                    text = vaultStatus.name,
+                    style = MorvaxTelemetryLabelStyle,
+                    color = statusColor
+                )
+            }
+
+            if (vaultStatus == VaultKeyStatus.CORRUPTED) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Corrupted encrypted entry is preserved. Confirm Clear below before saving a new key.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.errorRed
+                )
+            } else if (vaultStatus == VaultKeyStatus.UNRECOVERABLE) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Master key unrecoverable. Clear affected slot entries before re-saving.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.errorRed
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            OutlinedTextField(
+                value = slotDraft,
+                onValueChange = { slotDraft = it },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !isAnyKeyOpRunning,
+                singleLine = true,
+                label = { Text("${slot.displayLabel} API Key", color = colors.textSecondary) },
+                placeholder = {
+                    Text(
+                        text = when (vaultStatus) {
+                            VaultKeyStatus.PRESENT -> "Key Saved (enter new key to replace)"
+                            VaultKeyStatus.MISSING -> "Enter ${slot.displayLabel} API key"
+                            VaultKeyStatus.CORRUPTED -> "Clear corrupted slot first"
+                            VaultKeyStatus.UNRECOVERABLE -> "Clear unrecoverable slot first"
+                            VaultKeyStatus.TEMPORARY_UNAVAILABLE,
+                            VaultKeyStatus.STORAGE_UNCERTAIN -> "Vault temporarily unavailable"
+                        },
+                        color = colors.textSecondary
+                    )
+                },
+                visualTransformation = if (showKeyText) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                trailingIcon = {
+                    TextButton(onClick = { showKeyText = !showKeyText }) {
+                        Text(
+                            text = if (showKeyText) "Hide" else "Show",
+                            color = colors.neonGreen
+                        )
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.neonGreen,
+                    unfocusedBorderColor = colors.borderDim,
+                    focusedTextColor = colors.textPrimary,
+                    unfocusedTextColor = colors.textPrimary
+                )
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { onSaveKey(slotDraft) },
+                    enabled = canSave,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.neonGreen,
+                        contentColor = colors.deepBackground
+                    )
+                ) {
+                    Text("Save")
+                }
+
+                OutlinedButton(
+                    onClick = onRequestClear,
+                    enabled = canClear,
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (canClear) colors.errorRed else colors.borderDim
+                    )
+                ) {
+                    Text(
+                        text = "Clear",
+                        color = if (canClear) colors.errorRed else colors.textSecondary
+                    )
+                }
+            }
+
+            feedback?.let { fb ->
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = fb.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (fb.isError) colors.errorRed else colors.neonGreen
+                )
+            }
+        }
     }
 }
 
