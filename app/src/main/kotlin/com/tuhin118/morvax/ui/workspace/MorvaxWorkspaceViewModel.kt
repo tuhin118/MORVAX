@@ -63,7 +63,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MorvaxWorkspaceViewModel(
     private val preferencesRepository: PreferencesRepository,
@@ -77,6 +77,13 @@ class MorvaxWorkspaceViewModel(
     private val intentUnderstandingEngine: IntentUnderstandingEngine,
     private val systemLogManager: SystemLogManager
 ) : ViewModel() {
+
+    private enum class ActiveProviderOp {
+        NONE,
+        KEY_OPERATION,
+        PROVIDER_SELECTION,
+        CONFIG_UPDATE
+    }
 
     private val _uiState = MutableStateFlow(
         MorvaxWorkspaceUiState(
@@ -96,10 +103,10 @@ class MorvaxWorkspaceViewModel(
     private var activeOperationJob: Job? = null
     private var activeOperationToken: Long = 0L
 
-    // Atomic admission gates + Mutexes prevent concurrent duplicate Save/Clear/Config launches.
-    private val keyOpAdmission = AtomicBoolean(false)
+    // Single atomic admission gate coordinates Save/Clear, Provider Selection, and Config Updates
+    // so they can never overlap or race between check and admission.
+    private val activeProviderOp = AtomicReference(ActiveProviderOp.NONE)
     private val keyOperationMutex = Mutex()
-    private val configOpAdmission = AtomicBoolean(false)
     private val configOperationMutex = Mutex()
 
     private var lastLoggedVaultStatus: VaultKeyStatus? = null
@@ -865,15 +872,41 @@ class MorvaxWorkspaceViewModel(
         )
     }
 
+    private fun tryAcquireProviderOp(targetOp: ActiveProviderOp): Boolean {
+        if (!viewModelScope.isActive) return false
+        return activeProviderOp.compareAndSet(ActiveProviderOp.NONE, targetOp)
+    }
+
+    private fun launchCoordinatedProviderOp(
+        opType: ActiveProviderOp,
+        block: suspend () -> Unit
+    ) {
+        val job = try {
+            viewModelScope.launch {
+                block()
+            }
+        } catch (t: Throwable) {
+            activeProviderOp.compareAndSet(opType, ActiveProviderOp.NONE)
+            throw t
+        }
+        job.invokeOnCompletion {
+            activeProviderOp.compareAndSet(opType, ActiveProviderOp.NONE)
+        }
+    }
+
     private fun handleSaveProviderApiKey(
         providerIdKey: String,
         slot: ApiKeySlot,
         rawApiKey: String
     ) {
-        // Atomic admission gate outside coroutine launch prevents rapid duplicate Save/Clear launches.
-        if (!viewModelScope.isActive || !keyOpAdmission.compareAndSet(false, true)) return
+        if (!tryAcquireProviderOp(ActiveProviderOp.KEY_OPERATION)) {
+            _uiState.update {
+                it.copy(transientNotice = "Please wait for the active provider or key operation to finish.")
+            }
+            return
+        }
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.KEY_OPERATION) {
             try {
                 keyOperationMutex.withLock {
                     _uiState.update { state ->
@@ -921,7 +954,6 @@ class MorvaxWorkspaceViewModel(
                                 )
                             )
                             _uiState.update { state ->
-                                // Guard against stale provider result overwriting a newly selected provider.
                                 if (state.activeAiProvider.providerIdKey != providerIdKey) {
                                     state
                                 } else {
@@ -975,7 +1007,6 @@ class MorvaxWorkspaceViewModel(
                                     LogMetadataKey.VAULT_STATUS to LogScalar.Text(slotStatus.name)
                                 )
                             )
-                            // Do NOT increment slotSaveSuccessCounters[slot] so UI keeps input intact.
                             _uiState.update { state ->
                                 if (state.activeAiProvider.providerIdKey != providerIdKey) {
                                     state
@@ -1043,19 +1074,20 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
-        job.invokeOnCompletion {
-            keyOpAdmission.set(false)
-        }
     }
 
     private fun handleClearProviderApiKey(
         providerIdKey: String,
         slot: ApiKeySlot
     ) {
-        // Shares the exact same atomic admission gate and Mutex policy as Save.
-        if (!viewModelScope.isActive || !keyOpAdmission.compareAndSet(false, true)) return
+        if (!tryAcquireProviderOp(ActiveProviderOp.KEY_OPERATION)) {
+            _uiState.update {
+                it.copy(transientNotice = "Please wait for the active provider or key operation to finish.")
+            }
+            return
+        }
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.KEY_OPERATION) {
             try {
                 keyOperationMutex.withLock {
                     _uiState.update { state ->
@@ -1201,21 +1233,20 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
-        job.invokeOnCompletion {
-            keyOpAdmission.set(false)
-        }
     }
 
     private fun handleSelectActiveProvider(providerIdKey: String) {
-        if (keyOpAdmission.get()) {
-            _uiState.update {
-                it.copy(transientNotice = "Please wait for the active API key operation to finish.")
+        if (!tryAcquireProviderOp(ActiveProviderOp.PROVIDER_SELECTION)) {
+            val msg = if (activeProviderOp.get() == ActiveProviderOp.KEY_OPERATION) {
+                "Please wait for the active API key operation to finish."
+            } else {
+                "Please wait for the active configuration update to finish."
             }
+            _uiState.update { it.copy(transientNotice = msg) }
             return
         }
-        if (!viewModelScope.isActive || !configOpAdmission.compareAndSet(false, true)) return
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.PROVIDER_SELECTION) {
             try {
                 configOperationMutex.withLock {
                     _uiState.update { state ->
@@ -1230,9 +1261,9 @@ class MorvaxWorkspaceViewModel(
                     // Strictly delegate to AiProviderManager so unimplemented providers cannot bypass validation.
                     when (val result = aiProviderManager.selectActiveProvider(providerIdKey)) {
                         ConfigUpdateResult.Success -> {
-                            val snapshot = aiProviderManager.refreshActiveProviderStatus()
+                            val snapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
                             val summaryStatus = resolveSummaryVaultStatus(snapshot)
-                                ?: aiProviderManager.getActiveKeyStatus()
+                                ?: apiKeyVault.getAllProviderKeyStatuses(providerIdKey).let { resolveBestFromMap(it) }
                             lastLoggedVaultStatus = summaryStatus
                             _uiState.update { state ->
                                 state.copy(
@@ -1285,15 +1316,12 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
-        job.invokeOnCompletion {
-            configOpAdmission.set(false)
-        }
     }
 
     private fun handleUpdateModelId(modelId: String) {
-        if (!viewModelScope.isActive || !configOpAdmission.compareAndSet(false, true)) return
+        if (!tryAcquireProviderOp(ActiveProviderOp.CONFIG_UPDATE)) return
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.CONFIG_UPDATE) {
             try {
                 configOperationMutex.withLock {
                     _uiState.update { state ->
@@ -1373,15 +1401,12 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
-        job.invokeOnCompletion {
-            configOpAdmission.set(false)
-        }
     }
 
     private fun handleUpdateTimeouts(connectTimeoutMs: Int, readTimeoutMs: Int) {
-        if (!viewModelScope.isActive || !configOpAdmission.compareAndSet(false, true)) return
+        if (!tryAcquireProviderOp(ActiveProviderOp.CONFIG_UPDATE)) return
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.CONFIG_UPDATE) {
             try {
                 configOperationMutex.withLock {
                     _uiState.update { state ->
@@ -1459,15 +1484,12 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
-        job.invokeOnCompletion {
-            configOpAdmission.set(false)
-        }
     }
 
     private fun handleUpdateMaxOutputTokens(maxOutputTokens: Int) {
-        if (!viewModelScope.isActive || !configOpAdmission.compareAndSet(false, true)) return
+        if (!tryAcquireProviderOp(ActiveProviderOp.CONFIG_UPDATE)) return
 
-        val job = viewModelScope.launch {
+        launchCoordinatedProviderOp(ActiveProviderOp.CONFIG_UPDATE) {
             try {
                 configOperationMutex.withLock {
                     _uiState.update { state ->
@@ -1544,9 +1566,6 @@ class MorvaxWorkspaceViewModel(
                     }
                 }
             }
-        }
-        job.invokeOnCompletion {
-            configOpAdmission.set(false)
         }
     }
 
