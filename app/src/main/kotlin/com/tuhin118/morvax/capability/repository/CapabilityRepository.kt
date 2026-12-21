@@ -21,6 +21,7 @@ import com.tuhin118.morvax.capability.model.WorkflowRunState
 import com.tuhin118.morvax.capability.validation.JsonCanonicalizer
 import com.tuhin118.morvax.capability.validation.PackageValidationResult
 import com.tuhin118.morvax.capability.validation.PackageValidator
+import com.tuhin118.morvax.capability.validation.SemVer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -33,6 +34,7 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed interface PackageStoreResult {
     data class Success(val record: InstalledCapabilityRecord) : PackageStoreResult
@@ -60,6 +62,7 @@ class CapabilityRepository(
     private val activeDir = File(packagesRootDir, "active")
 
     private val fsAndDbMutex = Mutex()
+    private val isRecoveryCompleted = AtomicBoolean(false)
 
     suspend fun initializeAndRecover(validator: PackageValidator): StartupRecoveryReport =
         fsAndDbMutex.withLock {
@@ -69,17 +72,16 @@ class CapabilityRepository(
             val journalEntries = mutableListOf<JournalEntry>()
 
             dbHelper.runWriteTransaction { db ->
-                // Clear all ephemeral SESSION approvals on startup.
+                // Ephemeral SESSION approvals never survive process termination.
                 db.delete(
                     MorvaxCapabilityDbHelper.TABLE_CAPABILITY_APPROVALS,
                     "${MorvaxCapabilityDbHelper.COL_APPROVAL_SCOPE} = ?",
                     arrayOf(ApprovalScope.SESSION.name)
                 )
 
-                // Mark any non-terminal workflow runs from a prior process as INTERRUPTED_ON_CRASH.
                 db.query(
                     MorvaxCapabilityDbHelper.TABLE_WORKFLOW_RUNS,
-                    arrayOf(MorvaxCapabilityDbHelper.COL_RUN_ID, MorvaxCapabilityDbHelper.COL_STATE),
+                    arrayOf(MorvaxCapabilityDbHelper.COL_RUN_ID),
                     "${MorvaxCapabilityDbHelper.COL_STATE} IN (?, ?, ?, ?, ?)",
                     arrayOf(
                         WorkflowRunState.CREATED.name,
@@ -122,12 +124,13 @@ class CapabilityRepository(
                 journalEntries.addAll(queryJournalLocked(db))
             }
 
-            // Reconcile interrupted filesystem + SQLite operations from package_journal.
+            // Reconcile every interrupted journal entry checking BOTH staging and active paths against DB truth.
             for (entry in journalEntries) {
                 reconcileJournalEntry(entry)
             }
 
             cleanupOrphanStagingFiles()
+            cleanupOrphanActiveUuidFiles()
 
             // Reload all installed capabilities and verify SHA-256 + schema on disk.
             val dbRecords = dbHelper.runRead { db -> queryInstalledRecordsLocked(db) }
@@ -192,6 +195,7 @@ class CapabilityRepository(
                 }
             }
 
+            isRecoveryCompleted.set(true)
             StartupRecoveryReport(
                 loadedManifests = loadedManifests,
                 records = finalRecords,
@@ -204,9 +208,21 @@ class CapabilityRepository(
         validated: PackageValidationResult.Valid,
         upgradeConfirmed: Boolean
     ): PackageStoreResult = fsAndDbMutex.withLock {
+        if (!isRecoveryCompleted.get()) {
+            return@withLock PackageStoreResult.Failure(
+                failureCode = null,
+                userMessage = "Startup recovery has not completed yet; package operation rejected."
+            )
+        }
         ensureDirectoriesExist()
 
         val manifest = validated.manifest
+        val newSemVer = SemVer.parse(manifest.version)
+            ?: return@withLock PackageStoreResult.Failure(
+                failureCode = ValidationFailureCode.INVALID_ID_OR_SEMVER,
+                userMessage = "Invalid package SemVer format."
+            )
+
         val existing = dbHelper.runRead { db -> queryInstalledByIdLocked(db, manifest.id) }
 
         if (existing != null) {
@@ -216,10 +232,23 @@ class CapabilityRepository(
                     userMessage = "Built-in capabilities cannot be replaced."
                 )
             }
-            if (existing.version == manifest.version) {
+            val existingSemVer = SemVer.parse(existing.version)
+                ?: return@withLock PackageStoreResult.Failure(
+                    failureCode = ValidationFailureCode.INVALID_ID_OR_SEMVER,
+                    userMessage = "Installed capability has invalid SemVer metadata."
+                )
+
+            val cmp = newSemVer.compareTo(existingSemVer)
+            if (cmp == 0) {
                 return@withLock PackageStoreResult.Failure(
                     failureCode = ValidationFailureCode.ALREADY_INSTALLED,
                     userMessage = "Capability '${manifest.id}' v${manifest.version} is already installed."
+                )
+            }
+            if (cmp < 0) {
+                return@withLock PackageStoreResult.Failure(
+                    failureCode = ValidationFailureCode.DOWNGRADE_REJECTED,
+                    userMessage = "Downgrade rejected: '${manifest.id}' v${manifest.version} is lower than installed v${existing.version}."
                 )
             }
             if (!upgradeConfirmed) {
@@ -266,7 +295,6 @@ class CapabilityRepository(
                 )
             }
 
-            // Strictly require atomic move on the same filesystem; never overwrite an existing file.
             try {
                 withContext(Dispatchers.IO) {
                     Files.move(
@@ -344,7 +372,7 @@ class CapabilityRepository(
                         "${MorvaxCapabilityDbHelper.COL_ID} = ?",
                         arrayOf(record.id)
                     )
-                    // Invalidate ALL prior approvals on upgrade; old approvals never carry forward.
+                    // Invalidate ALL prior approvals (both SESSION and PERSISTENT) on upgrade.
                     db.delete(
                         MorvaxCapabilityDbHelper.TABLE_CAPABILITY_APPROVALS,
                         "${MorvaxCapabilityDbHelper.COL_CAPABILITY_ID} = ?",
@@ -365,7 +393,6 @@ class CapabilityRepository(
                 if (oldFile == null || !oldFile.exists() || safeDeleteFile(oldFile)) {
                     deleteJournalRowSafely(opId)
                 }
-                // If old file delete fails, journal row STATE_UPGRADE_DB_COMMITTED remains for startup retry.
             }
 
             PackageStoreResult.Success(savedRecord)
@@ -373,13 +400,18 @@ class CapabilityRepository(
             throw ce
         } catch (_: IOException) {
             safeDeleteFile(stagingFile)
-            deleteJournalRowSafely(opId)
+            if (!targetFile.exists() || safeDeleteFile(targetFile)) {
+                deleteJournalRowSafely(opId)
+            }
             PackageStoreResult.Failure(
                 failureCode = null,
                 userMessage = "Storage I/O error while saving package."
             )
         } catch (_: SQLiteException) {
             safeDeleteFile(stagingFile)
+            if (!targetFile.exists() || safeDeleteFile(targetFile)) {
+                deleteJournalRowSafely(opId)
+            }
             PackageStoreResult.Failure(
                 failureCode = null,
                 userMessage = "Database error while registering package."
@@ -388,6 +420,7 @@ class CapabilityRepository(
     }
 
     suspend fun removeImportedCapability(capabilityId: String): Boolean = fsAndDbMutex.withLock {
+        if (!isRecoveryCompleted.get()) return@withLock false
         val existing = dbHelper.runRead { db -> queryInstalledByIdLocked(db, capabilityId) }
             ?: return@withLock false
         if (existing.source == CapabilitySource.BUILT_IN) {
@@ -427,7 +460,6 @@ class CapabilityRepository(
             if (targetFile == null || !targetFile.exists() || safeDeleteFile(targetFile)) {
                 deleteJournalRowSafely(opId)
             }
-            // If file deletion fails, journal STATE_DB_DELETED persists for retry on next startup.
             true
         } catch (ce: CancellationException) {
             throw ce
@@ -441,6 +473,7 @@ class CapabilityRepository(
         capabilityId: String,
         newStatus: CapabilityStatus
     ): InstalledCapabilityRecord? = fsAndDbMutex.withLock {
+        if (!isRecoveryCompleted.get()) return@withLock null
         updateStatusInternal(capabilityId, newStatus)
     }
 
@@ -448,7 +481,8 @@ class CapabilityRepository(
         capabilityId: String,
         packageVersion: String,
         sha256Digest: String,
-        permissionId: String
+        permissionId: String,
+        approvalScope: ApprovalScope
     ): CapabilityApprovalRecord? {
         return dbHelper.runRead { db ->
             db.query(
@@ -457,8 +491,9 @@ class CapabilityRepository(
                 "${MorvaxCapabilityDbHelper.COL_CAPABILITY_ID} = ? AND " +
                     "${MorvaxCapabilityDbHelper.COL_PACKAGE_VERSION} = ? AND " +
                     "${MorvaxCapabilityDbHelper.COL_SHA256_DIGEST} = ? AND " +
-                    "${MorvaxCapabilityDbHelper.COL_PERMISSION_ID} = ?",
-                arrayOf(capabilityId, packageVersion, sha256Digest, permissionId),
+                    "${MorvaxCapabilityDbHelper.COL_PERMISSION_ID} = ? AND " +
+                    "${MorvaxCapabilityDbHelper.COL_APPROVAL_SCOPE} = ?",
+                arrayOf(capabilityId, packageVersion, sha256Digest, permissionId, approvalScope.name),
                 null,
                 null,
                 null
@@ -484,6 +519,7 @@ class CapabilityRepository(
                     putNull(MorvaxCapabilityDbHelper.COL_EXPIRES_AT_MS)
                 }
             }
+            // UNIQUE includes approval_scope, so SESSION and PERSISTENT remain strictly isolated.
             db.insertWithOnConflict(
                 MorvaxCapabilityDbHelper.TABLE_CAPABILITY_APPROVALS,
                 null,
@@ -506,6 +542,16 @@ class CapabilityRepository(
             throw ce
         } catch (_: SQLiteException) {
             // Best-effort cleanup; evaluator also checks live lifecycle & TTL fail-closed.
+        }
+    }
+
+    suspend fun revokePersistentApprovalsForCapability(capabilityId: String) {
+        dbHelper.runWriteTransaction { db ->
+            db.delete(
+                MorvaxCapabilityDbHelper.TABLE_CAPABILITY_APPROVALS,
+                "${MorvaxCapabilityDbHelper.COL_CAPABILITY_ID} = ? AND ${MorvaxCapabilityDbHelper.COL_APPROVAL_SCOPE} = ?",
+                arrayOf(capabilityId, ApprovalScope.PERSISTENT.name)
+            )
         }
     }
 
@@ -638,80 +684,60 @@ class CapabilityRepository(
     }
 
     private suspend fun reconcileJournalEntry(entry: JournalEntry) {
+        val dbRow = dbHelper.runRead { db -> queryInstalledByIdLocked(db, entry.capabilityId) }
+
         when (entry.opType) {
             OP_IMPORT -> {
-                when (entry.journalState) {
-                    STATE_STAGED -> {
-                        entry.stagingRelPath?.let { rel ->
-                            runCatching { resolveContainedFile(rel, stagingDir) }
-                                .getOrNull()?.let { safeDeleteFile(it) }
-                        }
-                        deleteJournalRowSafely(entry.opId)
-                    }
-                    STATE_FILE_MOVED -> {
-                        // Crash occurred after file move and before DB commit: roll back file cleanly.
-                        val target = runCatching {
-                            resolveContainedFile(entry.targetRelPath, activeDir)
-                        }.getOrNull()
-                        if (target == null || !target.exists() || safeDeleteFile(target)) {
-                            deleteJournalRowSafely(entry.opId)
-                        }
-                    }
-                    else -> deleteJournalRowSafely(entry.opId)
+                val stagingDeleted = deleteRelFileIfExists(entry.stagingRelPath, stagingDir)
+                val committedThisTarget = dbRow != null && dbRow.manifestRelPath == entry.targetRelPath
+                val targetHandled = if (committedThisTarget) {
+                    true
+                } else {
+                    // Handles crashes both AFTER Files.move and BEFORE FILE_MOVED update,
+                    // as well as AFTER FILE_MOVED and BEFORE DB commit.
+                    deleteRelFileIfExists(entry.targetRelPath, activeDir)
+                }
+                if (stagingDeleted && targetHandled) {
+                    deleteJournalRowSafely(entry.opId)
                 }
             }
             OP_UPGRADE -> {
-                when (entry.journalState) {
-                    STATE_UPGRADE_STAGED -> {
-                        entry.stagingRelPath?.let { rel ->
-                            runCatching { resolveContainedFile(rel, stagingDir) }
-                                .getOrNull()?.let { safeDeleteFile(it) }
-                        }
+                val stagingDeleted = deleteRelFileIfExists(entry.stagingRelPath, stagingDir)
+                val committedNewTarget = dbRow != null && dbRow.manifestRelPath == entry.targetRelPath
+                if (committedNewTarget) {
+                    // Upgrade committed in DB; finish deleting previous version file.
+                    val oldDeleted = deleteRelFileIfExists(entry.backupRelPath, activeDir)
+                    if (stagingDeleted && oldDeleted) {
                         deleteJournalRowSafely(entry.opId)
                     }
-                    STATE_UPGRADE_MOVED -> {
-                        // Crash occurred before DB update: roll back new file; previous version stays intact.
-                        val newTarget = runCatching {
-                            resolveContainedFile(entry.targetRelPath, activeDir)
-                        }.getOrNull()
-                        if (newTarget == null || !newTarget.exists() || safeDeleteFile(newTarget)) {
-                            deleteJournalRowSafely(entry.opId)
-                        }
+                } else {
+                    // Crash occurred before DB upgrade commit: roll back new target file, keep old version intact.
+                    val newTargetDeleted = deleteRelFileIfExists(entry.targetRelPath, activeDir)
+                    if (stagingDeleted && newTargetDeleted) {
+                        deleteJournalRowSafely(entry.opId)
                     }
-                    STATE_UPGRADE_DB_COMMITTED -> {
-                        // DB upgraded to new file; finish deleting orphaned previous version file.
-                        val oldRel = entry.backupRelPath
-                        if (oldRel == null) {
-                            deleteJournalRowSafely(entry.opId)
-                        } else {
-                            val oldFile = runCatching {
-                                resolveContainedFile(oldRel, activeDir)
-                            }.getOrNull()
-                            if (oldFile == null || !oldFile.exists() || safeDeleteFile(oldFile)) {
-                                deleteJournalRowSafely(entry.opId)
-                            }
-                        }
-                    }
-                    else -> deleteJournalRowSafely(entry.opId)
                 }
             }
             OP_REMOVE -> {
-                when (entry.journalState) {
-                    STATE_PENDING_DELETE -> {
+                if (dbRow == null) {
+                    // DB record was already deleted; ensure target file is deleted before removing journal.
+                    val targetDeleted = deleteRelFileIfExists(entry.targetRelPath, activeDir)
+                    if (targetDeleted) {
                         deleteJournalRowSafely(entry.opId)
                     }
-                    STATE_DB_DELETED -> {
-                        val target = runCatching {
-                            resolveContainedFile(entry.targetRelPath, activeDir)
-                        }.getOrNull()
-                        if (target == null || !target.exists() || safeDeleteFile(target)) {
-                            deleteJournalRowSafely(entry.opId)
-                        }
-                    }
-                    else -> deleteJournalRowSafely(entry.opId)
+                } else {
+                    // Crash occurred before DB delete commit: keep package intact and clear journal.
+                    deleteJournalRowSafely(entry.opId)
                 }
             }
+            else -> deleteJournalRowSafely(entry.opId)
         }
+    }
+
+    private fun deleteRelFileIfExists(relPath: String?, expectedDir: File): Boolean {
+        if (relPath.isNullOrBlank()) return true
+        val file = runCatching { resolveContainedFile(relPath, expectedDir) }.getOrNull() ?: return true
+        return !file.exists() || safeDeleteFile(file)
     }
 
     private fun ensureDirectoriesExist() {
@@ -723,8 +749,35 @@ class CapabilityRepository(
     private fun cleanupOrphanStagingFiles() {
         val files = stagingDir.listFiles() ?: return
         for (f in files) {
-            if (f.isFile) {
+            if (f.isFile && UUID_TMP_FILE_REGEX.matches(f.name)) {
                 safeDeleteFile(f)
+            }
+        }
+    }
+
+    private suspend fun cleanupOrphanActiveUuidFiles() {
+        val referencedRelPaths = dbHelper.runRead { db ->
+            val refs = HashSet<String>()
+            for (rec in queryInstalledRecordsLocked(db)) {
+                refs.add(rec.manifestRelPath)
+            }
+            for (j in queryJournalLocked(db)) {
+                refs.add(j.targetRelPath)
+                j.backupRelPath?.let { refs.add(it) }
+            }
+            refs
+        }
+
+        val files = activeDir.listFiles() ?: return
+        for (f in files) {
+            if (!f.isFile) continue
+            // Only remove MORVAX app-generated UUID `.json` files that have no DB or journal reference.
+            // Never blindly delete unknown or unexpected non-UUID files.
+            if (UUID_JSON_FILE_REGEX.matches(f.name)) {
+                val relPath = "active/${f.name}"
+                if (relPath !in referencedRelPaths) {
+                    safeDeleteFile(f)
+                }
             }
         }
     }
@@ -779,7 +832,7 @@ class CapabilityRepository(
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: SQLiteException) {
-            // Best-effort journal cleanup.
+            // Retain journal if deletion fails so next startup retries.
         }
     }
 
@@ -966,5 +1019,10 @@ class CapabilityRepository(
         private const val STATE_UPGRADE_DB_COMMITTED = "UPGRADE_DB_COMMITTED"
         private const val STATE_PENDING_DELETE = "PENDING_DELETE"
         private const val STATE_DB_DELETED = "DB_DELETED"
+
+        private val UUID_JSON_FILE_REGEX =
+            Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.json$")
+        private val UUID_TMP_FILE_REGEX =
+            Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.tmp$")
     }
 }
