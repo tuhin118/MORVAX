@@ -42,25 +42,8 @@ class MorvaxCapabilityDbHelper(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
 
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_CAPABILITY_APPROVALS (
-                $COL_APPROVAL_ID INTEGER PRIMARY KEY AUTOINCREMENT,
-                $COL_CAPABILITY_ID TEXT NOT NULL,
-                $COL_PACKAGE_VERSION TEXT NOT NULL,
-                $COL_SHA256_DIGEST TEXT NOT NULL,
-                $COL_PERMISSION_ID TEXT NOT NULL,
-                $COL_APPROVAL_SCOPE TEXT NOT NULL,
-                $COL_GRANTED_AT_MS INTEGER NOT NULL,
-                $COL_EXPIRES_AT_MS INTEGER,
-                FOREIGN KEY($COL_CAPABILITY_ID) REFERENCES $TABLE_INSTALLED_CAPABILITIES($COL_ID) ON DELETE CASCADE,
-                UNIQUE($COL_CAPABILITY_ID, $COL_PACKAGE_VERSION, $COL_SHA256_DIGEST, $COL_PERMISSION_ID)
-            )
-            """.trimIndent()
-        )
+        createApprovalsTableSql(db, TABLE_CAPABILITY_APPROVALS)
 
-        // Intentionally avoids FK on installed_capabilities so bounded non-sensitive
-        // execution history can remain safely after package removal without orphaned FKs.
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS $TABLE_WORKFLOW_RUNS (
@@ -102,7 +85,64 @@ class MorvaxCapabilityDbHelper(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Starts at version 1. Future upgrades must preserve capability and approval records.
+        if (oldVersion < 2) {
+            migrateV1ApprovalsToScopeIsolatedV2(db)
+        }
+    }
+
+    private fun migrateV1ApprovalsToScopeIsolatedV2(db: SQLiteDatabase) {
+        val tempTable = "${TABLE_CAPABILITY_APPROVALS}_v2"
+        db.execSQL("DROP TABLE IF EXISTS $tempTable")
+        createApprovalsTableSql(db, tempTable)
+
+        // Preserve ONLY existing rows with an explicit valid scope and valid parent capability;
+        // never fabricate or guess a scope for malformed records.
+        db.execSQL(
+            """
+            INSERT OR IGNORE INTO $tempTable (
+                $COL_CAPABILITY_ID,
+                $COL_PACKAGE_VERSION,
+                $COL_SHA256_DIGEST,
+                $COL_PERMISSION_ID,
+                $COL_APPROVAL_SCOPE,
+                $COL_GRANTED_AT_MS,
+                $COL_EXPIRES_AT_MS
+            )
+            SELECT
+                $COL_CAPABILITY_ID,
+                $COL_PACKAGE_VERSION,
+                $COL_SHA256_DIGEST,
+                $COL_PERMISSION_ID,
+                $COL_APPROVAL_SCOPE,
+                $COL_GRANTED_AT_MS,
+                $COL_EXPIRES_AT_MS
+            FROM $TABLE_CAPABILITY_APPROVALS
+            WHERE $COL_APPROVAL_SCOPE IN ('SESSION', 'PERSISTENT')
+              AND $COL_CAPABILITY_ID IN (SELECT $COL_ID FROM $TABLE_INSTALLED_CAPABILITIES)
+            """.trimIndent()
+        )
+
+        db.execSQL("DROP TABLE $TABLE_CAPABILITY_APPROVALS")
+        db.execSQL("ALTER TABLE $tempTable RENAME TO $TABLE_CAPABILITY_APPROVALS")
+    }
+
+    private fun createApprovalsTableSql(db: SQLiteDatabase, tableName: String) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $tableName (
+                $COL_APPROVAL_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_CAPABILITY_ID TEXT NOT NULL,
+                $COL_PACKAGE_VERSION TEXT NOT NULL,
+                $COL_SHA256_DIGEST TEXT NOT NULL,
+                $COL_PERMISSION_ID TEXT NOT NULL,
+                $COL_APPROVAL_SCOPE TEXT NOT NULL,
+                $COL_GRANTED_AT_MS INTEGER NOT NULL,
+                $COL_EXPIRES_AT_MS INTEGER,
+                FOREIGN KEY($COL_CAPABILITY_ID) REFERENCES $TABLE_INSTALLED_CAPABILITIES($COL_ID) ON DELETE CASCADE,
+                UNIQUE($COL_CAPABILITY_ID, $COL_PACKAGE_VERSION, $COL_SHA256_DIGEST, $COL_PERMISSION_ID, $COL_APPROVAL_SCOPE)
+            )
+            """.trimIndent()
+        )
     }
 
     suspend fun <T> runRead(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
@@ -126,7 +166,7 @@ class MorvaxCapabilityDbHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DATABASE_NAME = "morvax_capabilities.db"
-        const val DATABASE_VERSION = 1
+        const val DATABASE_VERSION = 2
 
         const val TABLE_INSTALLED_CAPABILITIES = "installed_capabilities"
         const val TABLE_CAPABILITY_APPROVALS = "capability_approvals"
