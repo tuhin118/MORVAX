@@ -233,7 +233,7 @@ class PackageValidator(
             )
         }
 
-        val id = requireString(root, "id", 3, CapabilityBounds.MAX_ID_LENGTH)
+        val id = requireStringExact(root, "id", 3, CapabilityBounds.MAX_ID_LENGTH)
         if (!CapabilityBounds.CAPABILITY_ID_REGEX.matches(id)) {
             throw ValidationRejectException(
                 ValidationFailureCode.INVALID_ID_OR_SEMVER,
@@ -247,11 +247,11 @@ class PackageValidator(
             )
         }
 
-        val version = requireString(root, "version", 5, CapabilityBounds.MAX_VERSION_LENGTH)
+        val version = requireStringExact(root, "version", 5, CapabilityBounds.MAX_VERSION_LENGTH)
         if (SemVer.parse(version) == null) {
             throw ValidationRejectException(
                 ValidationFailureCode.INVALID_ID_OR_SEMVER,
-                "Version must follow strict SemVer 2.0.0 format (e.g. 1.0.0 or 1.0.0-alpha.1)."
+                "Version must follow strict SemVer 2.0.0 format without whitespace (e.g. 1.0.0 or 1.0.0-alpha.1)."
             )
         }
 
@@ -277,7 +277,7 @@ class PackageValidator(
         val requiredPermissions = parsePermissions(root)
 
         val optionalProvidedDigest = if (root.entries.containsKey(JsonCanonicalizer.INTEGRITY_FIELD_NAME)) {
-            val digest = requireString(root, JsonCanonicalizer.INTEGRITY_FIELD_NAME, 64, 64)
+            val digest = requireStringExact(root, JsonCanonicalizer.INTEGRITY_FIELD_NAME, 64, 64)
             if (!CapabilityBounds.SHA256_HEX_REGEX.matches(digest)) {
                 throw ValidationRejectException(
                     ValidationFailureCode.DIGEST_MISMATCH,
@@ -461,7 +461,7 @@ class PackageValidator(
                 )
             rejectUnknownFields(stepObj, WORKFLOW_STEP_KEYS, "step")
 
-            val stepId = requireString(stepObj, "stepId", 1, 40)
+            val stepId = requireStringExact(stepObj, "stepId", 1, 40)
             if (!CapabilityBounds.IDENTIFIER_REGEX.matches(stepId)) {
                 throw ValidationRejectException(
                     ValidationFailureCode.INVALID_ID_OR_SEMVER,
@@ -788,7 +788,7 @@ class PackageValidator(
                     "Parameter spec must be a JSON object."
                 )
             rejectUnknownFields(obj, PARAMETER_SPEC_KEYS, fieldName)
-            val paramName = requireString(obj, "name", 1, 40)
+            val paramName = requireStringExact(obj, "name", 1, 40)
             if (!CapabilityBounds.IDENTIFIER_REGEX.matches(paramName)) {
                 throw ValidationRejectException(
                     ValidationFailureCode.INVALID_ID_OR_SEMVER,
@@ -1020,6 +1020,31 @@ class PackageValidator(
             )
         }
         return trimmed
+    }
+
+    private fun requireStringExact(
+        obj: CanonicalJsonValue.Obj,
+        key: String,
+        minLen: Int,
+        maxLen: Int
+    ): String {
+        val raw = obj.entries[key]
+            ?: throw ValidationRejectException(
+                ValidationFailureCode.MISSING_REQUIRED_FIELD,
+                "Missing required field: $key."
+            )
+        val str = (raw as? CanonicalJsonValue.Str)?.value
+            ?: throw ValidationRejectException(
+                ValidationFailureCode.INVALID_FIELD_TYPE,
+                "Field '$key' must be a JSON string."
+            )
+        if (str.length < minLen || str.length > maxLen) {
+            throw ValidationRejectException(
+                ValidationFailureCode.INVALID_FIELD_TYPE,
+                "Field '$key' length must be between $minLen and $maxLen."
+            )
+        }
+        return str
     }
 
     private fun requireStringAllowEmpty(
