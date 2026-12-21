@@ -12,12 +12,12 @@ import com.tuhin118.morvax.capability.model.SkillManifest
 import com.tuhin118.morvax.capability.model.ValidationFailureCode
 import com.tuhin118.morvax.capability.model.VerifyRuleType
 import com.tuhin118.morvax.capability.model.VerifySpec
+import com.tuhin118.morvax.capability.model.WorkflowFailureCode
 import com.tuhin118.morvax.capability.model.WorkflowManifest
 import com.tuhin118.morvax.capability.model.WorkflowRunRecord
 import com.tuhin118.morvax.capability.model.WorkflowStep
 import com.tuhin118.morvax.capability.repository.CapabilityRepository
 import com.tuhin118.morvax.capability.repository.PackageStoreResult
-import com.tuhin118.morvax.capability.tools.AiReasonTool
 import com.tuhin118.morvax.capability.tools.BuiltInToolRegistry
 import com.tuhin118.morvax.capability.tools.ConnectivityStatusReadTool
 import com.tuhin118.morvax.capability.tools.DeviceDiagnosticsReadTool
@@ -25,6 +25,7 @@ import com.tuhin118.morvax.capability.tools.TextTemplateFormatTool
 import com.tuhin118.morvax.capability.validation.JsonCanonicalizer
 import com.tuhin118.morvax.capability.validation.PackageValidationResult
 import com.tuhin118.morvax.capability.validation.PackageValidator
+import com.tuhin118.morvax.capability.validation.SemVer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,11 +51,17 @@ sealed interface CapabilityMutationOutcome {
     data class Failure(val userMessage: String) : CapabilityMutationOutcome
 }
 
+sealed interface CapabilityVerifyOutcome {
+    data class ActiveAndMatching(val summary: CapabilitySummary) : CapabilityVerifyOutcome
+    data class Rejected(val code: WorkflowFailureCode, val message: String) : CapabilityVerifyOutcome
+}
+
 class CapabilityRegistry(
     private val repository: CapabilityRepository,
     private val packageValidator: PackageValidator,
     private val toolRegistry: BuiltInToolRegistry,
-    private val auditLogger: CapabilityAuditLogger
+    private val auditLogger: CapabilityAuditLogger,
+    private val isCapabilityActivelyRunning: (String) -> Boolean = { false }
 ) {
 
     private val registryMutex = Mutex()
@@ -75,7 +82,6 @@ class CapabilityRegistry(
 
             loadedSummariesById.clear()
 
-            // Register mandatory immutable built-in read-only diagnostics workflow first.
             val builtInDiag = createBuiltInDiagnosticsSummary()
             loadedSummariesById[builtInDiag.id] = builtInDiag
 
@@ -113,12 +119,52 @@ class CapabilityRegistry(
         }
     }
 
+    /**
+     * Reads strictly from the immutable StateFlow snapshot for thread-safe visibility.
+     */
     fun getCapability(capabilityId: String): CapabilitySummary? {
-        return loadedSummariesById[capabilityId]
+        return _capabilities.value.firstOrNull { it.id == capabilityId }
     }
 
     fun getActiveCapabilities(): List<CapabilitySummary> {
         return _capabilities.value.filter { it.status == CapabilityStatus.ACTIVE }
+    }
+
+    fun verifyActiveAndUnchanged(
+        capabilityId: String,
+        expectedVersion: String,
+        expectedSha256: String
+    ): CapabilityVerifyOutcome {
+        val current = getCapability(capabilityId)
+            ?: return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_NOT_FOUND,
+                "Capability '$capabilityId' is no longer registered."
+            )
+        if (current.status == CapabilityStatus.QUARANTINED_CORRUPTED) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_QUARANTINED,
+                "Capability '${current.name}' is quarantined due to integrity mismatch."
+            )
+        }
+        if (current.status != CapabilityStatus.ACTIVE) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_NOT_ACTIVE,
+                "Capability '${current.name}' is ${current.status.name}; execution blocked."
+            )
+        }
+        if (!current.isCompatibleWithDeviceSdk) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_INCOMPATIBLE,
+                "Capability '${current.name}' is incompatible with this device."
+            )
+        }
+        if (current.version != expectedVersion || current.sha256Digest != expectedSha256) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_MODIFIED_CONCURRENTLY,
+                "Capability '${current.name}' changed since workflow plan was created; re-confirm and run again."
+            )
+        }
+        return CapabilityVerifyOutcome.ActiveAndMatching(current)
     }
 
     suspend fun refreshRunHistory() {
@@ -141,17 +187,55 @@ class CapabilityRegistry(
 
         return registryMutex.withLock {
             val existing = loadedSummariesById[valid.manifest.id]
-            if (existing != null &&
-                existing.source != CapabilitySource.BUILT_IN &&
-                existing.version != valid.manifest.version &&
-                !upgradeConfirmed
-            ) {
-                return@withLock CapabilityImportOutcome.UpgradeConfirmationRequired(
-                    capabilityId = valid.manifest.id,
-                    currentVersion = existing.version,
-                    newVersion = valid.manifest.version,
-                    rawBytes = rawBytes
-                )
+            if (existing != null) {
+                if (existing.source == CapabilitySource.BUILT_IN) {
+                    auditLogger.logCapabilityRejected(ValidationFailureCode.SECURITY_POLICY_VIOLATION)
+                    return@withLock CapabilityImportOutcome.Rejected(
+                        failureCode = ValidationFailureCode.SECURITY_POLICY_VIOLATION,
+                        userMessage = "Built-in capabilities cannot be replaced."
+                    )
+                }
+
+                if (isCapabilityActivelyRunning(existing.id)) {
+                    return@withLock CapabilityImportOutcome.Rejected(
+                        failureCode = ValidationFailureCode.UPGRADE_CONFIRMATION_REQUIRED,
+                        userMessage = "Cannot upgrade '${existing.name}' while it is actively running. Cancel the workflow first."
+                    )
+                }
+
+                val newSemVer = SemVer.parse(valid.manifest.version)
+                val oldSemVer = SemVer.parse(existing.version)
+                if (newSemVer == null || oldSemVer == null) {
+                    auditLogger.logCapabilityRejected(ValidationFailureCode.INVALID_ID_OR_SEMVER)
+                    return@withLock CapabilityImportOutcome.Rejected(
+                        failureCode = ValidationFailureCode.INVALID_ID_OR_SEMVER,
+                        userMessage = "Invalid semantic version format."
+                    )
+                }
+
+                val cmp = newSemVer.compareTo(oldSemVer)
+                if (cmp == 0) {
+                    auditLogger.logCapabilityRejected(ValidationFailureCode.ALREADY_INSTALLED)
+                    return@withLock CapabilityImportOutcome.Rejected(
+                        failureCode = ValidationFailureCode.ALREADY_INSTALLED,
+                        userMessage = "Capability '${existing.id}' v${valid.manifest.version} is already installed."
+                    )
+                }
+                if (cmp < 0) {
+                    auditLogger.logCapabilityRejected(ValidationFailureCode.DOWNGRADE_REJECTED)
+                    return@withLock CapabilityImportOutcome.Rejected(
+                        failureCode = ValidationFailureCode.DOWNGRADE_REJECTED,
+                        userMessage = "Downgrade rejected: v${valid.manifest.version} is lower than installed v${existing.version}."
+                    )
+                }
+                if (!upgradeConfirmed) {
+                    return@withLock CapabilityImportOutcome.UpgradeConfirmationRequired(
+                        capabilityId = valid.manifest.id,
+                        currentVersion = existing.version,
+                        newVersion = valid.manifest.version,
+                        rawBytes = rawBytes
+                    )
+                }
             }
 
             when (val storeResult = repository.importOrUpgradePackage(valid, upgradeConfirmed)) {
@@ -227,6 +311,11 @@ class CapabilityRegistry(
             if (current.source == CapabilitySource.BUILT_IN) {
                 return@withLock CapabilityMutationOutcome.Failure("Built-in capability cannot be disabled.")
             }
+            if (isCapabilityActivelyRunning(capabilityId)) {
+                return@withLock CapabilityMutationOutcome.Failure(
+                    "Cannot disable '${current.name}' while a workflow run is active; cancel the run first."
+                )
+            }
             if (current.status == CapabilityStatus.QUARANTINED_CORRUPTED ||
                 current.status == CapabilityStatus.INCOMPATIBLE
             ) {
@@ -247,6 +336,11 @@ class CapabilityRegistry(
                 ?: return@withLock CapabilityMutationOutcome.Failure("Capability not found.")
             if (current.source == CapabilitySource.BUILT_IN) {
                 return@withLock CapabilityMutationOutcome.Failure("Built-in capabilities cannot be removed.")
+            }
+            if (isCapabilityActivelyRunning(capabilityId)) {
+                return@withLock CapabilityMutationOutcome.Failure(
+                    "Cannot remove '${current.name}' while a workflow run is active; cancel the run first."
+                )
             }
             val removed = repository.removeImportedCapability(capabilityId)
             if (!removed) {
