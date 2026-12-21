@@ -10,32 +10,50 @@ import com.tuhin118.morvax.logs.model.LogMetadataKey
 import com.tuhin118.morvax.logs.model.LogScalar
 import com.tuhin118.morvax.logs.model.SystemLogEventCode
 import com.tuhin118.morvax.logs.model.SystemLogSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class MorvaxApp : Application() {
 
     lateinit var appContainer: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var startedActivityCount = 0
     private var isProcessInForeground = false
     private var lastLoggedTrimLevel: Int? = null
 
+    private val _isConfirmedForeground = MutableStateFlow(false)
+    val isConfirmedForeground: StateFlow<Boolean> = _isConfirmedForeground.asStateFlow()
+
     private val pendingBackgroundRunnable: Runnable = object : Runnable {
         override fun run() {
             if (startedActivityCount == 0 && isProcessInForeground) {
                 isProcessInForeground = false
+                _isConfirmedForeground.value = false
                 appContainer.systemLogManager.log(
                     eventCode = SystemLogEventCode.APP_ENTERED_BACKGROUND,
                     source = SystemLogSource.MORVAX_APP
                 )
+                appScope.launch {
+                    appContainer.capabilityPermissionEvaluator.onBackgroundOrLifecycleUncertain()
+                }
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        appContainer = AppContainer(applicationContext)
+        appContainer = AppContainer(
+            context = applicationContext,
+            isConfirmedForegroundProvider = { _isConfirmedForeground.value }
+        )
         appContainer.systemLogManager.log(
             eventCode = SystemLogEventCode.APP_INITIALIZED,
             source = SystemLogSource.MORVAX_APP
@@ -68,6 +86,7 @@ class MorvaxApp : Application() {
         override fun onActivityStarted(activity: Activity) {
             mainHandler.removeCallbacks(pendingBackgroundRunnable)
             startedActivityCount += 1
+            _isConfirmedForeground.value = true
             if (startedActivityCount == 1 && !isProcessInForeground) {
                 isProcessInForeground = true
                 lastLoggedTrimLevel = null
@@ -83,9 +102,13 @@ class MorvaxApp : Application() {
 
         override fun onActivityStopped(activity: Activity) {
             startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
-            if (startedActivityCount == 0 && isProcessInForeground && !activity.isChangingConfigurations) {
-                mainHandler.removeCallbacks(pendingBackgroundRunnable)
-                mainHandler.postDelayed(pendingBackgroundRunnable, BACKGROUND_DEBOUNCE_MS)
+            if (startedActivityCount == 0 && !activity.isChangingConfigurations) {
+                // Immediately fail-closed foreground state for SESSION approvals.
+                _isConfirmedForeground.value = false
+                if (isProcessInForeground) {
+                    mainHandler.removeCallbacks(pendingBackgroundRunnable)
+                    mainHandler.postDelayed(pendingBackgroundRunnable, BACKGROUND_DEBOUNCE_MS)
+                }
             }
         }
 
