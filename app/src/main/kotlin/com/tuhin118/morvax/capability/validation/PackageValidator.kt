@@ -3,7 +3,6 @@ package com.tuhin118.morvax.capability.validation
 import android.os.Build
 import android.util.JsonReader
 import android.util.JsonToken
-import com.tuhin118.morvax.capability.model.ApprovalScope
 import com.tuhin118.morvax.capability.model.CapabilityBounds
 import com.tuhin118.morvax.capability.model.CapabilityManifest
 import com.tuhin118.morvax.capability.model.CapabilityType
@@ -26,7 +25,6 @@ import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
-import java.util.Locale
 
 sealed interface PackageValidationResult {
     data class Valid(
@@ -250,10 +248,10 @@ class PackageValidator(
         }
 
         val version = requireString(root, "version", 5, CapabilityBounds.MAX_VERSION_LENGTH)
-        if (!CapabilityBounds.SEMVER_REGEX.matches(version)) {
+        if (SemVer.parse(version) == null) {
             throw ValidationRejectException(
                 ValidationFailureCode.INVALID_ID_OR_SEMVER,
-                "Version must follow MAJOR.MINOR.PATCH SemVer format."
+                "Version must follow strict SemVer 2.0.0 format (e.g. 1.0.0 or 1.0.0-alpha.1)."
             )
         }
 
@@ -528,7 +526,6 @@ class PackageValidator(
             )
         }
 
-        // Validate all dependency references exist and graph has zero cycles (Kahn's algorithm).
         for (step in steps) {
             for (dep in step.dependsOn) {
                 if (dep !in stepIds) {
@@ -542,7 +539,6 @@ class PackageValidator(
         val topoOrder = computeTopologicalOrderOrThrow(steps)
         val ancestorsByStep = computeTransitiveAncestors(steps)
 
-        // Validate step tool arguments & template references against declared inputs and ancestor outputs ONLY.
         for (step in steps) {
             val toolMeta = toolMetadataProvider(step.toolId)!!
             val allowedOutputsForStep = mutableMapOf<String, Set<String>>()
@@ -557,7 +553,6 @@ class PackageValidator(
             )
         }
 
-        // Store steps in validated topological order for deterministic canonicalization/planning.
         val stepsById = steps.associateBy { it.stepId }
         val orderedSteps = topoOrder.map { stepsById[it]!! }
 
@@ -1159,11 +1154,9 @@ class PackageValidator(
     }
 
     private fun looksLikeBinaryOrExecutable(bytes: ByteArray): Boolean {
-        // Reject NUL bytes anywhere in payload.
         for (b in bytes) {
             if (b == 0.toByte()) return true
         }
-        // Reject ZIP ("PK"), DEX ("dex\n"), and ELF magic headers.
         if (bytes.size >= 2 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
             return true
         }
