@@ -54,31 +54,40 @@ class CapabilityPermissionEvaluator(
             return PermissionEvaluationResult.MissingOsPermissions(missingOs)
         }
 
-        // 2. Version- and SHA-256-bound MORVAX approval check.
+        // 2. Scope-isolated, version- and SHA-256-bound MORVAX approval check.
         val unapproved = mutableListOf<PermissionRequirement>()
         for (req in capability.requiredPermissions) {
-            val approval = repository.getApproval(
+            val persistentApproval = repository.getApproval(
                 capabilityId = capability.id,
                 packageVersion = capability.version,
                 sha256Digest = capability.sha256Digest,
-                permissionId = req.permissionId
+                permissionId = req.permissionId,
+                approvalScope = ApprovalScope.PERSISTENT
             )
+            if (persistentApproval != null) {
+                continue
+            }
 
-            if (approval == null) {
+            val sessionApproval = repository.getApproval(
+                capabilityId = capability.id,
+                packageVersion = capability.version,
+                sha256Digest = capability.sha256Digest,
+                permissionId = req.permissionId,
+                approvalScope = ApprovalScope.SESSION
+            )
+            if (sessionApproval == null) {
                 unapproved.add(req)
                 continue
             }
 
-            if (approval.approvalScope == ApprovalScope.SESSION) {
-                // Fail-closed if lifecycle state is background or uncertain, or if 15m TTL expired.
-                if (!isConfirmedForegroundProvider()) {
-                    repository.revokeSessionApprovals()
-                    return PermissionEvaluationResult.LifecycleUncertainFailClosed
-                }
-                val expiresAt = approval.expiresAtMs
-                if (expiresAt == null || nowMs >= expiresAt) {
-                    unapproved.add(req)
-                }
+            if (!isConfirmedForegroundProvider()) {
+                repository.revokeSessionApprovals()
+                return PermissionEvaluationResult.LifecycleUncertainFailClosed
+            }
+
+            val expiresAt = sessionApproval.expiresAtMs
+            if (expiresAt == null || nowMs >= expiresAt) {
+                unapproved.add(req)
             }
         }
 
@@ -121,5 +130,9 @@ class CapabilityPermissionEvaluator(
 
     suspend fun onBackgroundOrLifecycleUncertain() {
         repository.revokeSessionApprovals()
+    }
+
+    suspend fun revokePersistentForCapability(capabilityId: String) {
+        repository.revokePersistentApprovalsForCapability(capabilityId)
     }
 }
