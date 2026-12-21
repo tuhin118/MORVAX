@@ -12,6 +12,13 @@ import com.tuhin118.morvax.ai.model.AiProviderConfig
 import com.tuhin118.morvax.ai.model.AiRole
 import com.tuhin118.morvax.ai.model.ApiKeySlot
 import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
+import com.tuhin118.morvax.capability.model.ApprovalScope
+import com.tuhin118.morvax.capability.model.PermissionRequirement
+import com.tuhin118.morvax.capability.permission.CapabilityPermissionEvaluator
+import com.tuhin118.morvax.capability.permission.PermissionEvaluationResult
+import com.tuhin118.morvax.capability.registry.CapabilityImportOutcome
+import com.tuhin118.morvax.capability.registry.CapabilityMutationOutcome
+import com.tuhin118.morvax.capability.registry.CapabilityRegistry
 import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.security.VaultClearResult
 import com.tuhin118.morvax.core.security.VaultKeyStatus
@@ -24,6 +31,8 @@ import com.tuhin118.morvax.core.state.IntentUiSnapshot
 import com.tuhin118.morvax.core.state.MorvaxActivityState
 import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
+import com.tuhin118.morvax.core.state.PendingPackageUpgradeUi
+import com.tuhin118.morvax.core.state.PendingWorkflowRunConfirmationUi
 import com.tuhin118.morvax.core.state.PerformanceProfile
 import com.tuhin118.morvax.core.state.ReducedMotionSetting
 import com.tuhin118.morvax.core.state.SlotFeedbackUi
@@ -46,6 +55,10 @@ import com.tuhin118.morvax.logs.model.LogScalar
 import com.tuhin118.morvax.logs.model.SystemLogEventCode
 import com.tuhin118.morvax.logs.model.SystemLogSeverity
 import com.tuhin118.morvax.logs.model.SystemLogSource
+import com.tuhin118.morvax.workflow.planner.WorkflowExecutionPlan
+import com.tuhin118.morvax.workflow.planner.WorkflowPlanResult
+import com.tuhin118.morvax.workflow.planner.WorkflowPlanner
+import com.tuhin118.morvax.workflow.runtime.WorkflowRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -63,6 +76,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class MorvaxWorkspaceViewModel(
@@ -75,7 +89,11 @@ class MorvaxWorkspaceViewModel(
     private val aiProviderConfigRepository: AiProviderConfigRepository,
     private val aiProviderManager: AiProviderManager,
     private val intentUnderstandingEngine: IntentUnderstandingEngine,
-    private val systemLogManager: SystemLogManager
+    private val systemLogManager: SystemLogManager,
+    private val capabilityRegistry: CapabilityRegistry,
+    private val capabilityPermissionEvaluator: CapabilityPermissionEvaluator,
+    private val workflowPlanner: WorkflowPlanner,
+    private val workflowRuntime: WorkflowRuntime
 ) : ViewModel() {
 
     private enum class ActiveProviderOp {
@@ -103,11 +121,15 @@ class MorvaxWorkspaceViewModel(
     private var activeOperationJob: Job? = null
     private var activeOperationToken: Long = 0L
 
-    // Single atomic admission gate coordinates Save/Clear, Provider Selection, and Config Updates
-    // so they can never overlap or race between check and admission.
     private val activeProviderOp = AtomicReference(ActiveProviderOp.NONE)
     private val keyOperationMutex = Mutex()
     private val configOperationMutex = Mutex()
+
+    private val capabilityOpAdmission = AtomicBoolean(false)
+    private val capabilityOpMutex = Mutex()
+    private var pendingUpgradeBytes: ByteArray? = null
+    private var pendingRunPlan: WorkflowExecutionPlan? = null
+    private var pendingApprovalReqs: List<PermissionRequirement> = emptyList()
 
     private var lastLoggedVaultStatus: VaultKeyStatus? = null
     private var lastDiagnosticLogAtMs: Long = 0L
@@ -176,6 +198,27 @@ class MorvaxWorkspaceViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            capabilityRegistry.capabilities.collectLatest { list ->
+                _uiState.update { state ->
+                    state.copy(capabilityState = state.capabilityState.copy(capabilities = list))
+                }
+            }
+        }
+        viewModelScope.launch {
+            capabilityRegistry.recentRuns.collectLatest { runs ->
+                _uiState.update { state ->
+                    state.copy(capabilityState = state.capabilityState.copy(recentRuns = runs))
+                }
+            }
+        }
+        viewModelScope.launch {
+            workflowRuntime.activeSnapshot.collectLatest { runSnap ->
+                _uiState.update { state ->
+                    state.copy(capabilityState = state.capabilityState.copy(activeRun = runSnap))
+                }
+            }
+        }
     }
 
     private fun bootstrapLocalStores() {
@@ -195,6 +238,8 @@ class MorvaxWorkspaceViewModel(
                     preferencesRepository.setActiveThreadId(resolvedId)
                 }
                 memoryRepository.loadAllConsented()
+                capabilityRegistry.initialize()
+
                 val snapshot = aiProviderManager.refreshActiveProviderStatus()
                 val keyStatus = resolveSummaryVaultStatus(snapshot) ?: aiProviderManager.getActiveKeyStatus()
                 val diagSnapshot = deviceDiagnostics.capture()
@@ -350,6 +395,417 @@ class MorvaxWorkspaceViewModel(
                     )
                 }
             }
+            is MorvaxControlEvent.ImportCapabilityBytes -> handleImportCapabilityBytes(event.rawBytes, upgradeConfirmed = false)
+            is MorvaxControlEvent.ReportCapabilityImportReadError -> {
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(
+                            isImporting = false,
+                            feedbackMessage = event.message,
+                            feedbackIsError = true
+                        )
+                    )
+                }
+            }
+            MorvaxControlEvent.ConfirmPendingUpgrade -> {
+                val bytes = pendingUpgradeBytes
+                pendingUpgradeBytes = null
+                _uiState.update { state ->
+                    state.copy(capabilityState = state.capabilityState.copy(pendingUpgrade = null))
+                }
+                if (bytes != null) {
+                    handleImportCapabilityBytes(bytes, upgradeConfirmed = true)
+                }
+            }
+            MorvaxControlEvent.CancelPendingUpgrade -> {
+                pendingUpgradeBytes = null
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(
+                            pendingUpgrade = null,
+                            feedbackMessage = "Package upgrade cancelled.",
+                            feedbackIsError = false
+                        )
+                    )
+                }
+            }
+            is MorvaxControlEvent.ActivateCapability -> handleCapabilityMutation(event.capabilityId, MutationKind.ACTIVATE)
+            is MorvaxControlEvent.DisableCapability -> handleCapabilityMutation(event.capabilityId, MutationKind.DISABLE)
+            is MorvaxControlEvent.RemoveCapability -> handleCapabilityMutation(event.capabilityId, MutationKind.REMOVE)
+            is MorvaxControlEvent.RequestRunCapability -> handleRequestRunCapability(event.capabilityId, event.rawInputs)
+            is MorvaxControlEvent.ConfirmPendingWorkflowRun -> handleConfirmPendingWorkflowRun(
+                event.approvalScope,
+                event.cloudConsentGranted
+            )
+            MorvaxControlEvent.CancelPendingWorkflowRun -> {
+                pendingRunPlan = null
+                pendingApprovalReqs = emptyList()
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(
+                            pendingRunConfirmation = null,
+                            feedbackMessage = "Workflow execution cancelled before running.",
+                            feedbackIsError = false
+                        )
+                    )
+                }
+            }
+            MorvaxControlEvent.CancelActiveWorkflow -> {
+                workflowRuntime.cancelActiveRun()
+            }
+            MorvaxControlEvent.DismissCapabilityFeedback -> {
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(feedbackMessage = null)
+                    )
+                }
+            }
+            MorvaxControlEvent.DismissChatSuggestion -> {
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(pendingChatSuggestion = null)
+                    )
+                }
+            }
+        }
+    }
+
+    private enum class MutationKind { ACTIVATE, DISABLE, REMOVE }
+
+    private fun handleImportCapabilityBytes(rawBytes: ByteArray, upgradeConfirmed: Boolean) {
+        if (!viewModelScope.isActive || !capabilityOpAdmission.compareAndSet(false, true)) return
+
+        val job = try {
+            viewModelScope.launch {
+                try {
+                    capabilityOpMutex.withLock {
+                        _uiState.update { state ->
+                            state.copy(
+                                capabilityState = state.capabilityState.copy(
+                                    isImporting = true,
+                                    feedbackMessage = null
+                                )
+                            )
+                        }
+
+                        when (val outcome = capabilityRegistry.importFromBytes(rawBytes, upgradeConfirmed)) {
+                            is CapabilityImportOutcome.Imported -> {
+                                pendingUpgradeBytes = null
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            pendingUpgrade = null,
+                                            feedbackMessage = "Imported '${outcome.summary.name}' (v${outcome.summary.version}) as ${outcome.summary.status.name}.",
+                                            feedbackIsError = false
+                                        ),
+                                        transientNotice = "Imported ${outcome.summary.name}"
+                                    )
+                                }
+                            }
+                            is CapabilityImportOutcome.UpgradeConfirmationRequired -> {
+                                pendingUpgradeBytes = outcome.rawBytes
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            pendingUpgrade = PendingPackageUpgradeUi(
+                                                capabilityId = outcome.capabilityId,
+                                                currentVersion = outcome.currentVersion,
+                                                newVersion = outcome.newVersion
+                                            )
+                                        )
+                                    )
+                                }
+                            }
+                            is CapabilityImportOutcome.Rejected -> {
+                                pendingUpgradeBytes = null
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            pendingUpgrade = null,
+                                            feedbackMessage = outcome.userMessage,
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    pendingUpgradeBytes = null
+                    _uiState.update { state ->
+                        state.copy(
+                            capabilityState = state.capabilityState.copy(
+                                feedbackMessage = "Failed to import capability package.",
+                                feedbackIsError = true
+                            )
+                        )
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        _uiState.update { state ->
+                            state.copy(capabilityState = state.capabilityState.copy(isImporting = false))
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            capabilityOpAdmission.set(false)
+            throw t
+        }
+        job.invokeOnCompletion {
+            capabilityOpAdmission.set(false)
+        }
+    }
+
+    private fun handleCapabilityMutation(capabilityId: String, kind: MutationKind) {
+        if (!viewModelScope.isActive || !capabilityOpAdmission.compareAndSet(false, true)) return
+
+        val job = try {
+            viewModelScope.launch {
+                try {
+                    capabilityOpMutex.withLock {
+                        val result = when (kind) {
+                            MutationKind.ACTIVATE -> capabilityRegistry.activateCapability(capabilityId)
+                            MutationKind.DISABLE -> capabilityRegistry.disableCapability(capabilityId)
+                            MutationKind.REMOVE -> capabilityRegistry.removeCapability(capabilityId)
+                        }
+
+                        when (result) {
+                            is CapabilityMutationOutcome.Success -> {
+                                if (kind == MutationKind.REMOVE && pendingRunPlan?.capability?.id == capabilityId) {
+                                    pendingRunPlan = null
+                                    pendingApprovalReqs = emptyList()
+                                }
+                                _uiState.update { state ->
+                                    val clearedPending = if (kind == MutationKind.REMOVE &&
+                                        state.capabilityState.pendingRunConfirmation?.capabilityId == capabilityId
+                                    ) {
+                                        null
+                                    } else {
+                                        state.capabilityState.pendingRunConfirmation
+                                    }
+                                    val clearedSuggestion = if (kind != MutationKind.ACTIVATE &&
+                                        state.capabilityState.pendingChatSuggestion?.capabilityId == capabilityId
+                                    ) {
+                                        null
+                                    } else {
+                                        state.capabilityState.pendingChatSuggestion
+                                    }
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            pendingRunConfirmation = clearedPending,
+                                            pendingChatSuggestion = clearedSuggestion,
+                                            feedbackMessage = result.message,
+                                            feedbackIsError = false
+                                        ),
+                                        transientNotice = result.message
+                                    )
+                                }
+                            }
+                            is CapabilityMutationOutcome.Failure -> {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = result.userMessage,
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    _uiState.update { state ->
+                        state.copy(
+                            capabilityState = state.capabilityState.copy(
+                                feedbackMessage = "Capability operation failed.",
+                                feedbackIsError = true
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            capabilityOpAdmission.set(false)
+            throw t
+        }
+        job.invokeOnCompletion {
+            capabilityOpAdmission.set(false)
+        }
+    }
+
+    private fun handleRequestRunCapability(capabilityId: String, rawInputs: Map<String, String>) {
+        if (!viewModelScope.isActive || !capabilityOpAdmission.compareAndSet(false, true)) return
+
+        val job = try {
+            viewModelScope.launch {
+                try {
+                    capabilityOpMutex.withLock {
+                        if (_uiState.value.capabilityState.activeRun.isActive) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    capabilityState = state.capabilityState.copy(
+                                        feedbackMessage = "Another workflow is already running.",
+                                        feedbackIsError = true
+                                    )
+                                )
+                            }
+                            return@withLock
+                        }
+
+                        when (val planRes = workflowPlanner.buildExecutionPlan(capabilityId, rawInputs)) {
+                            is WorkflowPlanResult.Rejected -> {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = planRes.userMessage,
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                            }
+                            is WorkflowPlanResult.Ready -> {
+                                val plan = planRes.plan
+                                val permEval = capabilityPermissionEvaluator.evaluateForExecution(plan.capability)
+                                val missingOs = when (permEval) {
+                                    is PermissionEvaluationResult.MissingOsPermissions -> permEval.missing
+                                    else -> emptyList()
+                                }
+                                val unapproved = when (permEval) {
+                                    is PermissionEvaluationResult.NeedsUserApproval -> permEval.unapproved
+                                    PermissionEvaluationResult.LifecycleUncertainFailClosed -> plan.capability.requiredPermissions
+                                    else -> emptyList()
+                                }
+
+                                pendingRunPlan = plan
+                                pendingApprovalReqs = unapproved
+
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            pendingChatSuggestion = null,
+                                            pendingRunConfirmation = PendingWorkflowRunConfirmationUi(
+                                                runId = plan.runId,
+                                                capabilityId = plan.capability.id,
+                                                capabilityName = plan.capability.name,
+                                                packageVersion = plan.capability.version,
+                                                totalSteps = plan.orderedSteps.size,
+                                                totalTimeoutMs = plan.totalTimeoutMs,
+                                                missingOsPermissions = missingOs,
+                                                pendingApprovals = unapproved,
+                                                lifecycleUncertainWarning = permEval == PermissionEvaluationResult.LifecycleUncertainFailClosed,
+                                                cloudDisclosure = plan.cloudDisclosure
+                                            )
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    _uiState.update { state ->
+                        state.copy(
+                            capabilityState = state.capabilityState.copy(
+                                feedbackMessage = "Failed to prepare workflow execution plan.",
+                                feedbackIsError = true
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            capabilityOpAdmission.set(false)
+            throw t
+        }
+        job.invokeOnCompletion {
+            capabilityOpAdmission.set(false)
+        }
+    }
+
+    private fun handleConfirmPendingWorkflowRun(
+        approvalScope: ApprovalScope,
+        cloudConsentGranted: Boolean
+    ) {
+        if (!viewModelScope.isActive || !capabilityOpAdmission.compareAndSet(false, true)) return
+
+        val job = try {
+            viewModelScope.launch {
+                try {
+                    capabilityOpMutex.withLock {
+                        val plan = pendingRunPlan
+                        val reqsToGrant = pendingApprovalReqs
+                        pendingRunPlan = null
+                        pendingApprovalReqs = emptyList()
+
+                        _uiState.update { state ->
+                            state.copy(
+                                capabilityState = state.capabilityState.copy(pendingRunConfirmation = null)
+                            )
+                        }
+
+                        if (plan == null) return@withLock
+
+                        if (reqsToGrant.isNotEmpty()) {
+                            val granted = capabilityPermissionEvaluator.grantApprovalsForCapability(
+                                capability = plan.capability,
+                                requirements = reqsToGrant,
+                                scope = approvalScope
+                            )
+                            if (!granted) {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = "Session approval failed because foreground state was not confirmed.",
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                                return@withLock
+                            }
+                        }
+
+                        val started = workflowRuntime.executeApprovedPlan(
+                            plan = plan,
+                            userConfirmedExecution = true,
+                            cloudTransferConsented = cloudConsentGranted,
+                            memoryCloudConsentGranted = false
+                        )
+                        if (!started) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    capabilityState = state.capabilityState.copy(
+                                        feedbackMessage = "Workflow could not start (busy or consent missing).",
+                                        feedbackIsError = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    _uiState.update { state ->
+                        state.copy(
+                            capabilityState = state.capabilityState.copy(
+                                feedbackMessage = "Failed to launch workflow.",
+                                feedbackIsError = true
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            capabilityOpAdmission.set(false)
+            throw t
+        }
+        job.invokeOnCompletion {
+            capabilityOpAdmission.set(false)
         }
     }
 
@@ -386,11 +842,12 @@ class MorvaxWorkspaceViewModel(
         val token = nextOperationToken()
         activeOperationJob?.cancel()
 
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            state.copy(
                 draftInput = "",
                 aiErrorState = null,
-                activeClarificationPrompt = null
+                activeClarificationPrompt = null,
+                capabilityState = state.capabilityState.copy(pendingChatSuggestion = null)
             )
         }
 
@@ -453,10 +910,11 @@ class MorvaxWorkspaceViewModel(
 
                 if (connectionMode != ConnectionMode.ONLINE) {
                     val offlineMsg = if (connectionMode == ConnectionMode.OFFLINE) {
-                        "Device is offline. Cloud AI is unavailable; message saved locally. Local commands (/status, /diagnostics) remain available."
+                        "Device is offline. Cloud AI is unavailable; message saved locally. Local commands (/status, /diagnostics) and local workflows remain available."
                     } else {
                         "Internet connection is unvalidated or degraded. Cloud AI cannot run reliably; message saved locally."
                     }
+                    val offlineSuggestion = workflowPlanner.suggestForChatInput(trimmedInput)
                     systemLogManager.log(
                         eventCode = SystemLogEventCode.AI_REQUEST_BLOCKED_OFFLINE,
                         source = SystemLogSource.WORKSPACE_VIEW_MODEL,
@@ -475,8 +933,8 @@ class MorvaxWorkspaceViewModel(
                         connectionTag = connTag
                     )
                     if (isCurrentToken(token)) {
-                        _uiState.update {
-                            it.copy(
+                        _uiState.update { state ->
+                            state.copy(
                                 activityState = MorvaxActivityState.ERROR,
                                 aiProcessingPhase = AiProcessingPhase.FAILED,
                                 isOperationActive = false,
@@ -484,6 +942,9 @@ class MorvaxWorkspaceViewModel(
                                 aiErrorState = AiErrorUiState(
                                     errorType = AiErrorType.OFFLINE_OR_DEGRADED,
                                     userMessage = offlineMsg
+                                ),
+                                capabilityState = state.capabilityState.copy(
+                                    pendingChatSuggestion = offlineSuggestion
                                 )
                             )
                         }
@@ -602,6 +1063,10 @@ class MorvaxWorkspaceViewModel(
 
         when {
             analysis.intentType == IntentType.ACTION_REQUEST -> {
+                // Only suggest a matching ACTIVE capability; NEVER auto-execute from chat or AI output.
+                val suggestion = workflowPlanner.suggestForChatInput(analysis.originalInput)
+                    ?: workflowPlanner.suggestForChatInput(analysis.interpretedGoal)
+
                 val actionNotice = buildString {
                     if (analysis.requiresClarification) {
                         val prompt = analysis.clarificationPrompt
@@ -611,7 +1076,11 @@ class MorvaxWorkspaceViewModel(
                     }
                     appendLine("Intent Detected: ACTION_REQUEST (Advisory Confidence: $formattedConfidence)")
                     appendLine("Interpreted Goal: ${analysis.interpretedGoal}")
-                    append("Note: System and tool action execution is not enabled yet. No device action was executed.")
+                    if (suggestion != null) {
+                        append("Suggested Capability: '${suggestion.capabilityName}'. Explicit user confirmation is required to run.")
+                    } else {
+                        append("No device/system control action was executed.")
+                    }
                 }
 
                 conversationRepository.appendMessage(
@@ -636,8 +1105,8 @@ class MorvaxWorkspaceViewModel(
 
                 if (!isCurrentToken(token)) return false
 
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    state.copy(
                         activityState = MorvaxActivityState.SUCCESS,
                         aiProcessingPhase = if (analysis.requiresClarification) {
                             AiProcessingPhase.AWAITING_CLARIFICATION
@@ -647,6 +1116,8 @@ class MorvaxWorkspaceViewModel(
                         isOperationActive = false,
                         statusDetail = if (analysis.requiresClarification) {
                             "Action clarification required"
+                        } else if (suggestion != null) {
+                            "Capability suggested (confirmation required)"
                         } else {
                             "Action intent logged"
                         },
@@ -655,7 +1126,8 @@ class MorvaxWorkspaceViewModel(
                             analysis.clarificationPrompt ?: IntentBounds.DEFAULT_ACTION_CLARIFICATION_PROMPT
                         } else {
                             null
-                        }
+                        },
+                        capabilityState = state.capabilityState.copy(pendingChatSuggestion = suggestion)
                     )
                 }
                 delay(400L)
@@ -822,6 +1294,7 @@ class MorvaxWorkspaceViewModel(
             appendLine("• ConnectionMode: ${mode.name}")
             appendLine("• AI Provider: ${providerState.providerDisplayName} (${providerState.modelId})")
             appendLine("• Key Slots: $slotSummary")
+            appendLine("• Capabilities: ${_uiState.value.capabilityState.capabilities.size} registered")
             appendLine("• PowerSave: ${diag.isPowerSaveMode} | Sys Reduced Motion: ${diag.isSystemReducedMotion}")
             append("• Consented Memory Entries: ${_uiState.value.memoryItems.size}")
         }
@@ -938,9 +1411,7 @@ class MorvaxWorkspaceViewModel(
                     val updatedSnapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
                     val slotStatus = slotVaultStatus(updatedSnapshot, slot)
                     val summaryStatus = resolveSummaryVaultStatus(updatedSnapshot)
-                        ?: apiKeyVault.getAllProviderKeyStatuses(providerIdKey).let { statuses ->
-                            resolveBestFromMap(statuses)
-                        }
+                        ?: apiKeyVault.getAllProviderKeyStatuses(providerIdKey).let { resolveBestFromMap(it) }
 
                     when (saveResult) {
                         VaultSaveResult.Success -> {
@@ -1118,9 +1589,7 @@ class MorvaxWorkspaceViewModel(
                     val updatedSnapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
                     val slotStatus = slotVaultStatus(updatedSnapshot, slot)
                     val summaryStatus = resolveSummaryVaultStatus(updatedSnapshot)
-                        ?: apiKeyVault.getAllProviderKeyStatuses(providerIdKey).let { statuses ->
-                            resolveBestFromMap(statuses)
-                        }
+                        ?: apiKeyVault.getAllProviderKeyStatuses(providerIdKey).let { resolveBestFromMap(it) }
 
                     when (clearResult) {
                         VaultClearResult.Success -> {
@@ -1258,7 +1727,6 @@ class MorvaxWorkspaceViewModel(
                         )
                     }
 
-                    // Strictly delegate to AiProviderManager so unimplemented providers cannot bypass validation.
                     when (val result = aiProviderManager.selectActiveProvider(providerIdKey)) {
                         ConfigUpdateResult.Success -> {
                             val snapshot = aiProviderManager.refreshProviderStatus(providerIdKey)
@@ -2000,6 +2468,9 @@ class MorvaxWorkspaceViewModel(
         activeOperationToken += 1L
         activeOperationJob?.cancel()
         activeOperationJob = null
+        workflowRuntime.cancelActiveRun()
+        pendingUpgradeBytes = null
+        pendingRunPlan = null
         super.onCleared()
     }
 
