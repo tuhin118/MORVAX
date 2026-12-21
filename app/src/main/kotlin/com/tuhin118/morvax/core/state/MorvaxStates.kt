@@ -8,11 +8,18 @@ import com.tuhin118.morvax.ai.model.ApiKeySlot
 import com.tuhin118.morvax.ai.model.ProviderDescriptor
 import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
 import com.tuhin118.morvax.ai.model.ProviderVaultHealth
+import com.tuhin118.morvax.capability.model.ApprovalScope
+import com.tuhin118.morvax.capability.model.CapabilitySummary
+import com.tuhin118.morvax.capability.model.CloudTransferDisclosure
+import com.tuhin118.morvax.capability.model.PermissionRequirement
+import com.tuhin118.morvax.capability.model.WorkflowRunRecord
+import com.tuhin118.morvax.capability.model.WorkflowSuggestion
 import com.tuhin118.morvax.core.security.VaultKeyStatus
 import com.tuhin118.morvax.data.model.ChatMessage
 import com.tuhin118.morvax.data.model.MemoryEntry
 import com.tuhin118.morvax.data.model.UserPreferences
 import com.tuhin118.morvax.intent.model.IntentType
+import com.tuhin118.morvax.workflow.runtime.WorkflowRunUiSnapshot
 
 enum class MorvaxActivityState {
     IDLE,
@@ -111,6 +118,27 @@ sealed interface MorvaxControlEvent {
     data object DismissAiError : MorvaxControlEvent
     data object ClearClarificationState : MorvaxControlEvent
     data object DismissProviderFeedback : MorvaxControlEvent
+
+    // Phase C Extensible Core, Capability Management & Workflow Events
+    class ImportCapabilityBytes(val rawBytes: ByteArray) : MorvaxControlEvent
+    data class ReportCapabilityImportReadError(val message: String) : MorvaxControlEvent
+    data object ConfirmPendingUpgrade : MorvaxControlEvent
+    data object CancelPendingUpgrade : MorvaxControlEvent
+    data class ActivateCapability(val capabilityId: String) : MorvaxControlEvent
+    data class DisableCapability(val capabilityId: String) : MorvaxControlEvent
+    data class RemoveCapability(val capabilityId: String) : MorvaxControlEvent
+    data class RequestRunCapability(
+        val capabilityId: String,
+        val rawInputs: Map<String, String> = emptyMap()
+    ) : MorvaxControlEvent
+    data class ConfirmPendingWorkflowRun(
+        val approvalScope: ApprovalScope,
+        val cloudConsentGranted: Boolean
+    ) : MorvaxControlEvent
+    data object CancelPendingWorkflowRun : MorvaxControlEvent
+    data object CancelActiveWorkflow : MorvaxControlEvent
+    data object DismissCapabilityFeedback : MorvaxControlEvent
+    data object DismissChatSuggestion : MorvaxControlEvent
 }
 
 @Immutable
@@ -168,6 +196,40 @@ data class ActiveAiProviderUiState(
 }
 
 @Immutable
+data class PendingPackageUpgradeUi(
+    val capabilityId: String,
+    val currentVersion: String,
+    val newVersion: String
+)
+
+@Immutable
+data class PendingWorkflowRunConfirmationUi(
+    val runId: String,
+    val capabilityId: String,
+    val capabilityName: String,
+    val packageVersion: String,
+    val totalSteps: Int,
+    val totalTimeoutMs: Long,
+    val missingOsPermissions: List<PermissionRequirement>,
+    val pendingApprovals: List<PermissionRequirement>,
+    val lifecycleUncertainWarning: Boolean,
+    val cloudDisclosure: CloudTransferDisclosure?
+)
+
+@Immutable
+data class CapabilityUiState(
+    val capabilities: List<CapabilitySummary> = emptyList(),
+    val recentRuns: List<WorkflowRunRecord> = emptyList(),
+    val activeRun: WorkflowRunUiSnapshot = WorkflowRunUiSnapshot(),
+    val pendingUpgrade: PendingPackageUpgradeUi? = null,
+    val pendingRunConfirmation: PendingWorkflowRunConfirmationUi? = null,
+    val pendingChatSuggestion: WorkflowSuggestion? = null,
+    val isImporting: Boolean = false,
+    val feedbackMessage: String? = null,
+    val feedbackIsError: Boolean = false
+)
+
+@Immutable
 data class IntentUiSnapshot(
     val intentType: IntentType,
     val confidence: Float,
@@ -214,5 +276,6 @@ data class MorvaxWorkspaceUiState(
     val activeAiProvider: ActiveAiProviderUiState = ActiveAiProviderUiState(),
     val lastIntentSnapshot: IntentUiSnapshot? = null,
     val activeClarificationPrompt: String? = null,
-    val aiErrorState: AiErrorUiState? = null
+    val aiErrorState: AiErrorUiState? = null,
+    val capabilityState: CapabilityUiState = CapabilityUiState()
 )
