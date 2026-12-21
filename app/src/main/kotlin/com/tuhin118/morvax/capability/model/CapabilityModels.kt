@@ -21,7 +21,7 @@ object CapabilityBounds {
     const val MAX_TOTAL_TIMEOUT_MS = 60_000
 
     const val MAX_ID_LENGTH = 64
-    const val MAX_VERSION_LENGTH = 24
+    const val MAX_VERSION_LENGTH = 48
     const val MAX_NAME_LENGTH = 60
     const val MAX_DESCRIPTION_LENGTH = 240
     const val MAX_REASON_LENGTH = 160
@@ -34,7 +34,6 @@ object CapabilityBounds {
     const val MAX_WORKFLOW_RUN_HISTORY = 100
 
     val CAPABILITY_ID_REGEX = Regex("^[a-z][a-z0-9._-]{2,63}$")
-    val SEMVER_REGEX = Regex("^\\d+\\.\\d+\\.\\d+$")
     val IDENTIFIER_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_-]{0,39}$")
     val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
 }
@@ -119,6 +118,7 @@ enum class ValidationFailureCode {
     SECURITY_POLICY_VIOLATION,
     DIGEST_MISMATCH,
     ALREADY_INSTALLED,
+    DOWNGRADE_REJECTED,
     UPGRADE_CONFIRMATION_REQUIRED
 }
 
@@ -127,11 +127,13 @@ enum class WorkflowFailureCode {
     CAPABILITY_NOT_ACTIVE,
     CAPABILITY_INCOMPATIBLE,
     CAPABILITY_QUARANTINED,
+    CAPABILITY_MODIFIED_CONCURRENTLY,
     CONCURRENT_WORKFLOW_ACTIVE,
     INPUT_VALIDATION_FAILED,
     PERMISSION_REQUIRED,
     PERMISSION_REVOKED,
     CLOUD_CONSENT_REQUIRED,
+    CLOUD_CONSENT_STALE,
     USER_DECLINED,
     TOOL_UNAVAILABLE,
     TOOL_EXECUTION_FAILED,
@@ -288,7 +290,7 @@ data class CapabilitySummary(
     val sha256Digest: String,
     val minCoreVersion: Int,
     val minAndroidSdk: Int,
-    val isCompatibleWithDevice: Boolean,
+    val isCompatibleWithDeviceSdk: Boolean,
     val requiresCloudAi: Boolean,
     val stepCount: Int,
     val requiredPermissions: List<PermissionRequirement>,
@@ -297,15 +299,57 @@ data class CapabilitySummary(
 
 @Immutable
 data class CloudTransferDisclosure(
+    val runId: String,
+    val capabilityId: String,
+    val capabilityVersion: String,
+    val capabilitySha256: String,
+    val providerIdKey: String,
     val providerDisplayName: String,
     val modelId: String,
-    val capabilityId: String,
     val stepIdsUsingCloud: List<String>,
     val dataFieldsIncluded: List<String>,
-    val finalPromptPreview: String,
     val transferPurpose: String,
     val isSingleRunConsentOnly: Boolean = true,
     val includesPersonalMemory: Boolean = false
+)
+
+/**
+ * Exact pre-dispatch Cloud AI consent payload presented to the user right before
+ * executing `ai.reason`, showing the complete untruncated payload bound to
+ * provider, model, capability, version, digest, run ID, and payload SHA-256.
+ */
+@Immutable
+data class PendingCloudConsentRequest(
+    val runId: String,
+    val stepId: String,
+    val capabilityId: String,
+    val capabilityName: String,
+    val capabilityVersion: String,
+    val capabilitySha256: String,
+    val providerIdKey: String,
+    val providerDisplayName: String,
+    val modelId: String,
+    val dataFieldsIncluded: List<String>,
+    val exactSystemInstructionSummary: String,
+    val exactFullUserPayload: String,
+    val payloadSha256: String,
+    val payloadBytes: Int,
+    val transferPurpose: String,
+    val includesPersonalMemory: Boolean = false,
+    val isSingleRunConsentOnly: Boolean = true
+)
+
+@Immutable
+data class CloudConsentGrant(
+    val runId: String,
+    val stepId: String,
+    val capabilityId: String,
+    val capabilityVersion: String,
+    val capabilitySha256: String,
+    val providerIdKey: String,
+    val modelId: String,
+    val payloadSha256: String,
+    val memoryContentConsented: Boolean
 )
 
 @Immutable
