@@ -2,23 +2,43 @@ package com.tuhin118.morvax.capability.validation
 
 /**
  * Strict SemVer 2.0.0 parser and comparator.
+ * - Rejects leading/trailing/internal whitespace
  * - Rejects leading zeros on numeric core/prerelease identifiers
- * - Compares major/minor/patch numerically (never lexicographically)
+ * - Compares major/minor/patch and numeric prerelease identifiers by numeric magnitude (arbitrary digit length)
  * - Normal releases have higher precedence than prereleases (1.0.0 > 1.0.0-alpha.1)
  * - Ignores build metadata (`+...`) in version precedence comparison
  */
 data class SemVer(
-    val major: Int,
-    val minor: Int,
-    val patch: Int,
+    val major: String,
+    val minor: String,
+    val patch: String,
     val prerelease: List<String> = emptyList(),
     val buildMetadata: String? = null
 ) : Comparable<SemVer> {
 
+    constructor(
+        major: Int,
+        minor: Int,
+        patch: Int,
+        prerelease: List<String> = emptyList(),
+        buildMetadata: String? = null
+    ) : this(
+        major = major.coerceAtLeast(0).toString(),
+        minor = minor.coerceAtLeast(0).toString(),
+        patch = patch.coerceAtLeast(0).toString(),
+        prerelease = prerelease,
+        buildMetadata = buildMetadata
+    )
+
     override fun compareTo(other: SemVer): Int {
-        if (major != other.major) return major.compareTo(other.major)
-        if (minor != other.minor) return minor.compareTo(other.minor)
-        if (patch != other.patch) return patch.compareTo(other.patch)
+        val majorCmp = compareNumericStrings(major, other.major)
+        if (majorCmp != 0) return majorCmp
+
+        val minorCmp = compareNumericStrings(minor, other.minor)
+        if (minorCmp != 0) return minorCmp
+
+        val patchCmp = compareNumericStrings(patch, other.patch)
+        if (patchCmp != 0) return patchCmp
 
         val thisIsStable = prerelease.isEmpty()
         val otherIsStable = other.prerelease.isEmpty()
@@ -57,19 +77,21 @@ data class SemVer(
 
     companion object {
         private val SEMVER_2_0_REGEX = Regex(
-            "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)" +
-                "(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?" +
+            "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)" +
+                "(?:-((?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?" +
                 "(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$"
         )
         private val NUMERIC_ONLY_REGEX = Regex("^[0-9]+$")
 
         fun parse(raw: String): SemVer? {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty() || trimmed.length > 48) return null
-            val match = SEMVER_2_0_REGEX.matchEntire(trimmed) ?: return null
-            val major = match.groupValues[1].toIntOrNull() ?: return null
-            val minor = match.groupValues[2].toIntOrNull() ?: return null
-            val patch = match.groupValues[3].toIntOrNull() ?: return null
+            if (raw.isEmpty() || raw.length > 48) return null
+            for (ch in raw) {
+                if (ch.isWhitespace()) return null
+            }
+            val match = SEMVER_2_0_REGEX.matchEntire(raw) ?: return null
+            val major = match.groupValues[1]
+            val minor = match.groupValues[2]
+            val patch = match.groupValues[3]
             val prereleaseRaw = match.groupValues[4]
             val buildRaw = match.groupValues[5].ifEmpty { null }
             val preParts = if (prereleaseRaw.isEmpty()) emptyList() else prereleaseRaw.split('.')
