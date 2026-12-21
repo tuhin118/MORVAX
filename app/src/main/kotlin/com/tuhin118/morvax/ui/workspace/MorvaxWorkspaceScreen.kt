@@ -3,7 +3,10 @@ package com.tuhin118.morvax.ui.workspace
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,6 +32,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -41,6 +46,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,11 +57,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.tuhin118.morvax.ai.model.AiBounds
+import com.tuhin118.morvax.capability.model.CapabilityBounds
+import com.tuhin118.morvax.capability.model.CapabilityStatus
+import com.tuhin118.morvax.capability.model.WorkflowSuggestion
 import com.tuhin118.morvax.core.state.AiErrorUiState
 import com.tuhin118.morvax.core.state.IntentUiSnapshot
 import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
 import com.tuhin118.morvax.data.model.MessageRole
+import com.tuhin118.morvax.ui.capability.CapabilityManagerSheet
 import com.tuhin118.morvax.ui.components.DarkGlassCard
 import com.tuhin118.morvax.ui.components.MessageBubbleCard
 import com.tuhin118.morvax.ui.components.MorvaxAiCoreStage
@@ -66,6 +76,12 @@ import com.tuhin118.morvax.ui.settings.MorvaxSettingsSheet
 import com.tuhin118.morvax.ui.theme.LocalMorvaxColors
 import com.tuhin118.morvax.ui.theme.LocalMorvaxMotionConfig
 import com.tuhin118.morvax.ui.theme.MorvaxTelemetryLabelStyle
+import com.tuhin118.morvax.workflow.runtime.WorkflowRunUiSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -77,8 +93,27 @@ fun MorvaxWorkspaceScreen(
     val colors = LocalMorvaxColors.current
     val motionConfig = LocalMorvaxMotionConfig.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showCapabilitySheet by remember { mutableStateOf(false) }
+
+    val jsonPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            when (val readResult = readBoundedPackageUri(context, uri)) {
+                is BoundedUriReadResult.Success -> {
+                    onEvent(MorvaxControlEvent.ImportCapabilityBytes(readResult.bytes))
+                }
+                is BoundedUriReadResult.Error -> {
+                    onEvent(MorvaxControlEvent.ReportCapabilityImportReadError(readResult.message))
+                }
+            }
+        }
+    }
 
     val isKeyboardOpen = WindowInsets.isImeVisible
     val hasMessages by remember(uiState.messages) {
@@ -123,6 +158,13 @@ fun MorvaxWorkspaceScreen(
                     onEvent(MorvaxControlEvent.RefreshSystemInfo)
                     showSettingsSheet = true
                 }
+            )
+
+            CapabilityQuickStrip(
+                totalCount = uiState.capabilityState.capabilities.size,
+                activeCount = uiState.capabilityState.capabilities.count { it.status == CapabilityStatus.ACTIVE },
+                isWorkflowRunning = uiState.capabilityState.activeRun.isActive,
+                onOpenCapabilities = { showCapabilitySheet = true }
             )
 
             MorvaxAiCoreStage(
@@ -180,6 +222,26 @@ fun MorvaxWorkspaceScreen(
                 }
             }
 
+            val activeWorkflow = uiState.capabilityState.activeRun
+            if (activeWorkflow.runId != null && activeWorkflow.isActive) {
+                ActiveWorkflowStatusBanner(
+                    snapshot = activeWorkflow,
+                    onCancel = { onEvent(MorvaxControlEvent.CancelActiveWorkflow) },
+                    onInspect = { showCapabilitySheet = true }
+                )
+            }
+
+            uiState.capabilityState.pendingChatSuggestion?.let { suggestion ->
+                WorkflowSuggestionBanner(
+                    suggestion = suggestion,
+                    onReviewAndRun = {
+                        showCapabilitySheet = true
+                        onEvent(MorvaxControlEvent.RequestRunCapability(suggestion.capabilityId))
+                    },
+                    onDismiss = { onEvent(MorvaxControlEvent.DismissChatSuggestion) }
+                )
+            }
+
             uiState.activeClarificationPrompt?.let { prompt ->
                 ClarificationBanner(
                     prompt = prompt,
@@ -211,6 +273,144 @@ fun MorvaxWorkspaceScreen(
                 onDismiss = { showSettingsSheet = false }
             )
         }
+
+        if (showCapabilitySheet) {
+            CapabilityManagerSheet(
+                uiState = uiState,
+                onEvent = onEvent,
+                onPickJsonFile = {
+                    jsonPickerLauncher.launch(
+                        arrayOf("application/json", "text/plain", "application/octet-stream")
+                    )
+                },
+                onDismiss = { showCapabilitySheet = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CapabilityQuickStrip(
+    totalCount: Int,
+    activeCount: Int,
+    isWorkflowRunning: Boolean,
+    onOpenCapabilities: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.glassSurface)
+            .border(
+                width = 1.dp,
+                color = if (isWorkflowRunning) colors.accentCyan else colors.borderDim,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onOpenCapabilities)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = if (isWorkflowRunning) "WORKFLOW RUNNING" else "CAPABILITIES & WORKFLOWS",
+            style = MorvaxTelemetryLabelStyle,
+            color = if (isWorkflowRunning) colors.accentCyan else colors.neonGreen
+        )
+        Text(
+            text = "$activeCount/$totalCount ACTIVE • OPEN",
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textSecondary
+        )
+    }
+}
+
+@Composable
+private fun ActiveWorkflowStatusBanner(
+    snapshot: WorkflowRunUiSnapshot,
+    onCancel: () -> Unit,
+    onInspect: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    DarkGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clickable(onClick = onInspect),
+        borderColor = colors.accentCyan
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${snapshot.capabilityName ?: snapshot.capabilityId} • ${snapshot.state.name}",
+                    style = MorvaxTelemetryLabelStyle,
+                    color = colors.accentCyan
+                )
+                Text(
+                    text = "Step ${snapshot.currentStepIndex} of ${snapshot.totalSteps}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+            }
+            TextButton(onClick = onCancel) {
+                Text("Cancel", color = colors.errorRed)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkflowSuggestionBanner(
+    suggestion: WorkflowSuggestion,
+    onReviewAndRun: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    DarkGlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        borderColor = colors.neonGreen
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text(
+                text = "SUGGESTED CAPABILITY: ${suggestion.capabilityName}",
+                style = MorvaxTelemetryLabelStyle,
+                color = colors.neonGreen
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = suggestion.reason,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = colors.textSecondary)
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Button(
+                    onClick = onReviewAndRun,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.neonGreen,
+                        contentColor = colors.deepBackground
+                    )
+                ) {
+                    Text("Review & Run")
+                }
+            }
+        }
     }
 }
 
@@ -224,21 +424,21 @@ private fun EmptyWorkspaceWelcomeCard(
     DarkGlassCard(modifier = modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "MORVAX // PHASE 2 AI & INTENT ENGINE",
+                text = "MORVAX // UNIFIED AI INTERFACE",
                 style = MorvaxTelemetryLabelStyle,
                 color = colors.neonGreen
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Welcome. MORVAX is ready for unified conversation and intent analysis.",
+                text = "System ready for conversation, diagnostics, and approved workflows.",
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary
             )
             Spacer(modifier = Modifier.height(6.dp))
             val statusSummary = if (hasUsableKey) {
-                "Google Gemini ($modelId) is configured. Send a message below, or type /status or /diagnostics for local telemetry."
+                "Google Gemini ($modelId) is configured. Send a message, type /status, or open Capabilities & Workflows above."
             } else {
-                "Open the top Settings icon to save your Gemini API key. Local commands (/status, /diagnostics) work offline without an API key."
+                "Open Settings to configure API keys, or open Capabilities & Workflows above to run local diagnostics without an API key."
             }
             Text(
                 text = statusSummary,
@@ -431,6 +631,48 @@ private fun UnifiedInputDock(
                 )
             }
         }
+    }
+}
+
+private sealed interface BoundedUriReadResult {
+    data class Success(val bytes: ByteArray) : BoundedUriReadResult
+    data class Error(val message: String) : BoundedUriReadResult
+}
+
+private suspend fun readBoundedPackageUri(
+    context: Context,
+    uri: Uri
+): BoundedUriReadResult = withContext(Dispatchers.IO) {
+    try {
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: return@withContext BoundedUriReadResult.Error("Unable to open selected file.")
+
+        stream.use { input ->
+            val buffer = ByteArray(4096)
+            val output = ByteArrayOutputStream()
+            var totalBytes = 0
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                totalBytes += read
+                if (totalBytes > CapabilityBounds.MAX_PACKAGE_BYTES) {
+                    return@withContext BoundedUriReadResult.Error(
+                        "Selected package exceeds the ${CapabilityBounds.MAX_PACKAGE_BYTES / 1024} KB limit."
+                    )
+                }
+                output.write(buffer, 0, read)
+            }
+            val bytes = output.toByteArray()
+            if (bytes.isEmpty()) {
+                BoundedUriReadResult.Error("Selected file is empty.")
+            } else {
+                BoundedUriReadResult.Success(bytes)
+            }
+        }
+    } catch (_: SecurityException) {
+        BoundedUriReadResult.Error("Permission denied reading selected file.")
+    } catch (_: IOException) {
+        BoundedUriReadResult.Error("I/O error reading selected file.")
     }
 }
 
