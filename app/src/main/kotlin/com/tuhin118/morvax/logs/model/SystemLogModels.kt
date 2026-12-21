@@ -44,7 +44,10 @@ enum class SystemLogSource(val moduleId: String) {
     MEMORY_REPO("MemoryRepository"),
     PREFERENCES_REPO("PreferencesRepository"),
     DEVICE_DIAGNOSTICS("DeviceDiagnostics"),
-    SYSTEM_LOG_MANAGER("SystemLogManager")
+    SYSTEM_LOG_MANAGER("SystemLogManager"),
+    CAPABILITY_REGISTRY("CAPABILITY_REGISTRY"),
+    PACKAGE_VALIDATOR("PACKAGE_VALIDATOR"),
+    WORKFLOW_RUNTIME("WORKFLOW_RUNTIME")
 }
 
 enum class SystemLogEventCode(
@@ -220,6 +223,61 @@ enum class SystemLogEventCode(
         category = SystemLogCategory.INTERNAL_ERROR,
         defaultSeverity = SystemLogSeverity.ERROR,
         staticDescription = "An unexpected workspace operation error occurred."
+    ),
+    // Phase C Capability & Workflow Audit Codes
+    CAPABILITY_IMPORTED(
+        code = "CAPABILITY_IMPORTED",
+        category = SystemLogCategory.PLUGIN_EXTENSION,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Capability package imported in pending-approval state."
+    ),
+    CAPABILITY_REJECTED(
+        code = "CAPABILITY_REJECTED",
+        category = SystemLogCategory.PLUGIN_EXTENSION,
+        defaultSeverity = SystemLogSeverity.WARN,
+        staticDescription = "Capability package rejected by validation."
+    ),
+    CAPABILITY_ACTIVATED(
+        code = "CAPABILITY_ACTIVATED",
+        category = SystemLogCategory.PLUGIN_EXTENSION,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Capability package activated by user."
+    ),
+    CAPABILITY_REMOVED(
+        code = "CAPABILITY_REMOVED",
+        category = SystemLogCategory.PLUGIN_EXTENSION,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Imported capability package removed."
+    ),
+    CAPABILITY_QUARANTINED(
+        code = "CAPABILITY_QUARANTINED",
+        category = SystemLogCategory.PLUGIN_EXTENSION,
+        defaultSeverity = SystemLogSeverity.ERROR,
+        staticDescription = "Capability package quarantined due to integrity mismatch."
+    ),
+    WORKFLOW_STARTED(
+        code = "WORKFLOW_STARTED",
+        category = SystemLogCategory.WORKFLOW,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Declarative workflow execution started."
+    ),
+    WORKFLOW_COMPLETED(
+        code = "WORKFLOW_COMPLETED",
+        category = SystemLogCategory.WORKFLOW,
+        defaultSeverity = SystemLogSeverity.INFO,
+        staticDescription = "Declarative workflow execution verified and completed."
+    ),
+    WORKFLOW_FAILED(
+        code = "WORKFLOW_FAILED",
+        category = SystemLogCategory.WORKFLOW,
+        defaultSeverity = SystemLogSeverity.ERROR,
+        staticDescription = "Declarative workflow execution failed or terminated."
+    ),
+    WORKFLOW_VERIFICATION_FAILED(
+        code = "WORKFLOW_VERIFICATION_FAILED",
+        category = SystemLogCategory.WORKFLOW,
+        defaultSeverity = SystemLogSeverity.ERROR,
+        staticDescription = "Declarative workflow failed post-execution verification."
     )
 }
 
@@ -245,7 +303,13 @@ enum class LogMetadataKey(val keyName: String) {
     COMMAND_TYPE("command_type"),
     CONFIG_FIELD("config_field"),
     ITEM_COUNT("item_count"),
-    REQUIRES_CLARIFICATION("requires_clarification")
+    REQUIRES_CLARIFICATION("requires_clarification"),
+    CAPABILITY_ID("capability_id"),
+    PACKAGE_VERSION("package_version"),
+    STEP_COUNT("step_count"),
+    WORKFLOW_STATE("workflow_state"),
+    FAILURE_CODE("failure_code"),
+    RUN_ID("run_id")
 }
 
 sealed interface LogScalar {
