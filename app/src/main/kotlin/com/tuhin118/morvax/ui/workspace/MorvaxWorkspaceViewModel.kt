@@ -13,12 +13,14 @@ import com.tuhin118.morvax.ai.model.AiRole
 import com.tuhin118.morvax.ai.model.ApiKeySlot
 import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
 import com.tuhin118.morvax.capability.model.ApprovalScope
+import com.tuhin118.morvax.capability.model.CloudConsentGrant
 import com.tuhin118.morvax.capability.model.PermissionRequirement
 import com.tuhin118.morvax.capability.permission.CapabilityPermissionEvaluator
 import com.tuhin118.morvax.capability.permission.PermissionEvaluationResult
 import com.tuhin118.morvax.capability.registry.CapabilityImportOutcome
 import com.tuhin118.morvax.capability.registry.CapabilityMutationOutcome
 import com.tuhin118.morvax.capability.registry.CapabilityRegistry
+import com.tuhin118.morvax.capability.registry.CapabilityVerifyOutcome
 import com.tuhin118.morvax.core.security.ApiKeyVault
 import com.tuhin118.morvax.core.security.VaultClearResult
 import com.tuhin118.morvax.core.security.VaultKeyStatus
@@ -450,6 +452,11 @@ class MorvaxWorkspaceViewModel(
                     )
                 }
             }
+            is MorvaxControlEvent.ApprovePendingCloudConsent -> handleApprovePendingCloudConsent(event.grant)
+            is MorvaxControlEvent.DeclinePendingCloudConsent -> handleDeclinePendingCloudConsent(
+                event.runId,
+                event.stepId
+            )
             MorvaxControlEvent.CancelActiveWorkflow -> {
                 workflowRuntime.cancelActiveRun()
             }
@@ -472,6 +479,28 @@ class MorvaxWorkspaceViewModel(
 
     private enum class MutationKind { ACTIVATE, DISABLE, REMOVE }
 
+    private fun handleApprovePendingCloudConsent(grant: CloudConsentGrant) {
+        viewModelScope.launch {
+            val accepted = workflowRuntime.submitCloudConsentGrant(grant)
+            if (!accepted) {
+                _uiState.update { state ->
+                    state.copy(
+                        capabilityState = state.capabilityState.copy(
+                            feedbackMessage = "Cloud consent prompt is no longer active.",
+                            feedbackIsError = true
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleDeclinePendingCloudConsent(runId: String, stepId: String) {
+        viewModelScope.launch {
+            workflowRuntime.declinePendingCloudConsent(runId, stepId)
+        }
+    }
+
     private fun handleImportCapabilityBytes(rawBytes: ByteArray, upgradeConfirmed: Boolean) {
         if (!viewModelScope.isActive || !capabilityOpAdmission.compareAndSet(false, true)) return
 
@@ -491,10 +520,27 @@ class MorvaxWorkspaceViewModel(
                         when (val outcome = capabilityRegistry.importFromBytes(rawBytes, upgradeConfirmed)) {
                             is CapabilityImportOutcome.Imported -> {
                                 pendingUpgradeBytes = null
+                                val capId = outcome.summary.id
+                                if (pendingRunPlan?.capability?.id == capId) {
+                                    pendingRunPlan = null
+                                    pendingApprovalReqs = emptyList()
+                                }
                                 _uiState.update { state ->
+                                    val clearedConfirm = if (state.capabilityState.pendingRunConfirmation?.capabilityId == capId) {
+                                        null
+                                    } else {
+                                        state.capabilityState.pendingRunConfirmation
+                                    }
+                                    val clearedSuggestion = if (state.capabilityState.pendingChatSuggestion?.capabilityId == capId) {
+                                        null
+                                    } else {
+                                        state.capabilityState.pendingChatSuggestion
+                                    }
                                     state.copy(
                                         capabilityState = state.capabilityState.copy(
                                             pendingUpgrade = null,
+                                            pendingRunConfirmation = clearedConfirm,
+                                            pendingChatSuggestion = clearedSuggestion,
                                             feedbackMessage = "Imported '${outcome.summary.name}' (v${outcome.summary.version}) as ${outcome.summary.status.name}.",
                                             feedbackIsError = false
                                         ),
@@ -574,12 +620,13 @@ class MorvaxWorkspaceViewModel(
 
                         when (result) {
                             is CapabilityMutationOutcome.Success -> {
-                                if (kind == MutationKind.REMOVE && pendingRunPlan?.capability?.id == capabilityId) {
+                                val invalidatesPlan = kind == MutationKind.REMOVE || kind == MutationKind.DISABLE
+                                if (invalidatesPlan && pendingRunPlan?.capability?.id == capabilityId) {
                                     pendingRunPlan = null
                                     pendingApprovalReqs = emptyList()
                                 }
                                 _uiState.update { state ->
-                                    val clearedPending = if (kind == MutationKind.REMOVE &&
+                                    val clearedPending = if (invalidatesPlan &&
                                         state.capabilityState.pendingRunConfirmation?.capabilityId == capabilityId
                                     ) {
                                         null
@@ -751,6 +798,70 @@ class MorvaxWorkspaceViewModel(
 
                         if (plan == null) return@withLock
 
+                        // Verify capability is still active, compatible, and unchanged (same version & SHA-256).
+                        when (
+                            val verifyOutcome = capabilityRegistry.verifyActiveAndUnchanged(
+                                capabilityId = plan.capability.id,
+                                expectedVersion = plan.capability.version,
+                                expectedSha256 = plan.capability.sha256Digest
+                            )
+                        ) {
+                            is CapabilityVerifyOutcome.Rejected -> {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = verifyOutcome.message,
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                                return@withLock
+                            }
+                            is CapabilityVerifyOutcome.ActiveAndMatching -> Unit
+                        }
+
+                        val disclosure = plan.cloudDisclosure
+                        if (disclosure != null) {
+                            if (!cloudConsentGranted) {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = "Cloud AI data-transfer consent is required to start this workflow.",
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                                return@withLock
+                            }
+                            val currentConfig = aiProviderManager.config.value
+                            if (currentConfig.providerIdKey != disclosure.providerIdKey ||
+                                currentConfig.modelId != disclosure.modelId
+                            ) {
+                                _uiState.update { state ->
+                                    state.copy(
+                                        capabilityState = state.capabilityState.copy(
+                                            feedbackMessage = "Active AI provider or model changed since plan was prepared; please confirm again.",
+                                            feedbackIsError = true
+                                        )
+                                    )
+                                }
+                                return@withLock
+                            }
+                        }
+
+                        val osCheck = capabilityPermissionEvaluator.evaluateForExecution(plan.capability)
+                        if (osCheck is PermissionEvaluationResult.MissingOsPermissions) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    capabilityState = state.capabilityState.copy(
+                                        feedbackMessage = "Required Android OS permission is missing.",
+                                        feedbackIsError = true
+                                    )
+                                )
+                            }
+                            return@withLock
+                        }
+
                         if (reqsToGrant.isNotEmpty()) {
                             val granted = capabilityPermissionEvaluator.grantApprovalsForCapability(
                                 capability = plan.capability,
@@ -777,10 +888,12 @@ class MorvaxWorkspaceViewModel(
                             memoryCloudConsentGranted = false
                         )
                         if (!started) {
+                            val reason = workflowRuntime.activeSnapshot.value.failureMessage
+                                ?: "Workflow could not start (busy or stale plan)."
                             _uiState.update { state ->
                                 state.copy(
                                     capabilityState = state.capabilityState.copy(
-                                        feedbackMessage = "Workflow could not start (busy or consent missing).",
+                                        feedbackMessage = reason,
                                         feedbackIsError = true
                                     )
                                 )
@@ -2471,6 +2584,7 @@ class MorvaxWorkspaceViewModel(
         workflowRuntime.cancelActiveRun()
         pendingUpgradeBytes = null
         pendingRunPlan = null
+        pendingApprovalReqs = emptyList()
         super.onCleared()
     }
 
