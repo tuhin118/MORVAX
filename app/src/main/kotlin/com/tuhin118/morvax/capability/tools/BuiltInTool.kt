@@ -1,5 +1,6 @@
 package com.tuhin118.morvax.capability.tools
 
+import com.tuhin118.morvax.capability.model.CloudConsentGrant
 import com.tuhin118.morvax.capability.model.ManifestScalarValue
 import com.tuhin118.morvax.capability.model.ParameterSpec
 import com.tuhin118.morvax.capability.model.WorkflowFailureCode
@@ -7,9 +8,13 @@ import com.tuhin118.morvax.capability.validation.ToolMetadataForValidation
 
 data class ToolExecutionContext(
     val runId: String,
+    val stepId: String = "",
     val capabilityId: String,
+    val capabilityVersion: String = "",
+    val capabilitySha256: String = "",
     val cloudTransferConsented: Boolean,
-    val memoryCloudConsentGranted: Boolean
+    val memoryCloudConsentGranted: Boolean,
+    val cloudConsentGrant: CloudConsentGrant? = null
 )
 
 sealed interface BuiltInToolResult {
