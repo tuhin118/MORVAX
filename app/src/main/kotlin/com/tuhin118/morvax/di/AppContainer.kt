@@ -203,7 +203,10 @@ class AppContainer(
             repository = capabilityRepository,
             packageValidator = packageValidator,
             toolRegistry = builtInToolRegistry,
-            auditLogger = capabilityAuditLogger
+            auditLogger = capabilityAuditLogger,
+            isCapabilityActivelyRunning = { capabilityId ->
+                workflowRuntime.isCapabilityActivelyRunning(capabilityId)
+            }
         )
     }
 
@@ -226,7 +229,8 @@ class AppContainer(
             toolRegistry = builtInToolRegistry,
             permissionEvaluator = capabilityPermissionEvaluator,
             executionVerifier = executionVerifier,
-            auditLogger = capabilityAuditLogger
+            auditLogger = capabilityAuditLogger,
+            aiProviderManager = aiProviderManager
         )
     }
 
