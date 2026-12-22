@@ -71,7 +71,7 @@ class WorkflowPlanner(
                 return WorkflowSuggestion(
                     capabilityId = cap.id,
                     capabilityName = cap.name,
-                    reason = "Matched active capability hint '$matchedHint'. Explicit confirmation required to run."
+                    reason = "Matched active capability '$matchedHint'. Confirmation required to run."
                 )
             }
         }
@@ -128,7 +128,7 @@ class WorkflowPlanner(
         val parameterSpecs: List<ParameterSpec>
         val plannedSteps: List<PlannedStep>
         val totalTimeoutMs: Long
-        val requiresConfirm: Boolean
+        val requiresConfirm = true
 
         when (manifest) {
             is SkillManifest -> {
@@ -153,9 +153,10 @@ class WorkflowPlanner(
                         verify = manifest.verificationRule
                     )
                 )
-                totalTimeoutMs = manifest.timeoutMs.toLong()
-                    .coerceIn(CapabilityBounds.MIN_TOTAL_TIMEOUT_MS.toLong(), CapabilityBounds.MAX_TOTAL_TIMEOUT_MS.toLong())
-                requiresConfirm = true
+                totalTimeoutMs = manifest.timeoutMs.toLong().coerceIn(
+                    CapabilityBounds.MIN_TOTAL_TIMEOUT_MS.toLong(),
+                    CapabilityBounds.MAX_TOTAL_TIMEOUT_MS.toLong()
+                )
             }
             is WorkflowManifest -> {
                 if (manifest.steps.isEmpty() || manifest.steps.size > CapabilityBounds.MAX_WORKFLOW_STEPS) {
@@ -178,9 +179,10 @@ class WorkflowPlanner(
                         verify = step.verify
                     )
                 }
-                totalTimeoutMs = manifest.totalTimeoutMs.toLong()
-                    .coerceIn(CapabilityBounds.MIN_TOTAL_TIMEOUT_MS.toLong(), CapabilityBounds.MAX_TOTAL_TIMEOUT_MS.toLong())
-                requiresConfirm = true
+                totalTimeoutMs = manifest.totalTimeoutMs.toLong().coerceIn(
+                    CapabilityBounds.MIN_TOTAL_TIMEOUT_MS.toLong(),
+                    CapabilityBounds.MAX_TOTAL_TIMEOUT_MS.toLong()
+                )
             }
         }
 
@@ -199,7 +201,12 @@ class WorkflowPlanner(
             }
         }
 
-        val cloudDisclosure = buildCloudDisclosureIfNeeded(summary, plannedSteps, resolvedInputs)
+        val cloudDisclosure = buildCloudDisclosureIfNeeded(
+            runId = runId,
+            summary = summary,
+            steps = plannedSteps,
+            resolvedInputs = resolvedInputs
+        )
 
         return WorkflowPlanResult.Ready(
             WorkflowExecutionPlan(
@@ -262,6 +269,7 @@ class WorkflowPlanner(
     }
 
     private fun buildCloudDisclosureIfNeeded(
+        runId: String,
         summary: CapabilitySummary,
         steps: List<PlannedStep>,
         resolvedInputs: Map<String, ManifestScalarValue>
@@ -274,15 +282,10 @@ class WorkflowPlanner(
             ?: config.activeProviderId.displayName
 
         val fieldsIncluded = linkedSetOf<String>()
-        val promptPreviewBuilder = StringBuilder()
-
         for (step in cloudSteps) {
-            val rawPrompt = (step.arguments["taskPrompt"] as? ManifestScalarValue.Str)?.value
-                ?: (step.arguments["untrustedInstruction"] as? ManifestScalarValue.Str)?.value
-                ?: ""
-
-            if (rawPrompt.isNotEmpty()) {
-                when (val refs = ImmutableSecurityKernel.extractAndValidateTemplateReferences(rawPrompt)) {
+            for (argVal in step.arguments.values) {
+                val rawStr = (argVal as? ManifestScalarValue.Str)?.value ?: continue
+                when (val refs = ImmutableSecurityKernel.extractAndValidateTemplateReferences(rawStr)) {
                     is ImmutableSecurityKernel.TemplateParseResult.Valid -> {
                         for (ref in refs.references) {
                             when (ref) {
@@ -299,8 +302,6 @@ class WorkflowPlanner(
                     }
                     is ImmutableSecurityKernel.TemplateParseResult.Invalid -> Unit
                 }
-                if (promptPreviewBuilder.isNotEmpty()) promptPreviewBuilder.append(" | ")
-                promptPreviewBuilder.append(rawPrompt.take(280))
             }
         }
 
@@ -309,13 +310,16 @@ class WorkflowPlanner(
         }
 
         return CloudTransferDisclosure(
+            runId = runId,
+            capabilityId = summary.id,
+            capabilityVersion = summary.version,
+            capabilitySha256 = summary.sha256Digest,
+            providerIdKey = config.providerIdKey,
             providerDisplayName = providerName,
             modelId = config.modelId,
-            capabilityId = summary.id,
             stepIdsUsingCloud = cloudSteps.map { it.stepId },
             dataFieldsIncluded = fieldsIncluded.toList(),
-            finalPromptPreview = promptPreviewBuilder.toString().ifBlank { "(Static task prompt)" },
-            transferPurpose = "Execute AI reasoning step for '${summary.name}' (excludes API keys, logs, chat history, personal memory content, device model, and package name).",
+            transferPurpose = "Run AI reasoning for '${summary.name}'. Exact untruncated payload and SHA-256 will be shown for your confirmation before sending. API keys, logs, chat history, personal memory, device model, and package name are excluded.",
             isSingleRunConsentOnly = true,
             includesPersonalMemory = false
         )
