@@ -13,6 +13,7 @@ import com.tuhin118.morvax.capability.model.ParameterSpec
 import com.tuhin118.morvax.capability.model.ParameterType
 import com.tuhin118.morvax.capability.model.WorkflowFailureCode
 import com.tuhin118.morvax.capability.security.ImmutableSecurityKernel
+import com.tuhin118.morvax.capability.validation.JsonCanonicalizer
 import com.tuhin118.morvax.core.system.ConnectivityMonitor
 import com.tuhin118.morvax.core.system.DeviceDiagnostics
 import com.tuhin118.morvax.data.model.MemoryCategory
@@ -194,7 +195,9 @@ class TextTemplateFormatTool : BuiltInTool {
 
 /**
  * Sandboxed Cloud AI reasoning tool routing strictly through [AiProviderManager.generate]
- * and the existing Phase B ThreeKeyFallbackEngine. Requires explicit runtime Cloud transfer consent.
+ * and the existing Phase B ThreeKeyFallbackEngine. Requires explicit runtime Cloud transfer
+ * consent bound to runId, stepId, capabilityId, version, digest, providerIdKey, modelId,
+ * and exact final user payload SHA-256.
  */
 class AiReasonTool(
     private val aiProviderManager: AiProviderManager
@@ -235,10 +238,23 @@ class AiReasonTool(
     ): BuiltInToolResult {
         currentCoroutineContext().ensureActive()
 
-        if (!context.cloudTransferConsented) {
+        val grant = context.cloudConsentGrant
+        if (!context.cloudTransferConsented || grant == null) {
             return BuiltInToolResult.Failure(
                 failureCode = WorkflowFailureCode.CLOUD_CONSENT_REQUIRED,
-                userMessage = "Explicit Cloud AI data-transfer consent is required for this run."
+                userMessage = "Explicit Cloud AI exact-payload consent is required before dispatch."
+            )
+        }
+
+        if (grant.runId != context.runId ||
+            grant.stepId != context.stepId ||
+            grant.capabilityId != context.capabilityId ||
+            grant.capabilityVersion != context.capabilityVersion ||
+            grant.capabilitySha256 != context.capabilitySha256
+        ) {
+            return BuiltInToolResult.Failure(
+                failureCode = WorkflowFailureCode.CLOUD_CONSENT_STALE,
+                userMessage = "Cloud AI consent binding no longer matches this workflow step."
             )
         }
 
@@ -260,13 +276,30 @@ class AiReasonTool(
             AiBounds.MAX_OUTPUT_TOKENS
         )
 
-        val userEnvelope = ImmutableSecurityKernel.encodeUntrustedAiUserEnvelope(
+        val userEnvelope = buildUserEnvelope(
             capabilityId = context.capabilityId,
-            untrustedTaskInstruction = untrustedInstruction,
-            minimizedContextFields = mapOf(
-                "taskPrompt" to ManifestScalarValue.Str(taskPrompt)
-            )
+            taskPrompt = taskPrompt,
+            untrustedInstruction = untrustedInstruction
         )
+        val actualPayloadSha256 = JsonCanonicalizer.computeSha256Hex(userEnvelope)
+        if (!JsonCanonicalizer.digestsMatchConstantTime(grant.payloadSha256, actualPayloadSha256)) {
+            return BuiltInToolResult.Failure(
+                failureCode = WorkflowFailureCode.CLOUD_CONSENT_STALE,
+                userMessage = "Cloud AI payload changed after consent was granted; dispatch aborted."
+            )
+        }
+
+        // Verify providerIdKey and modelId remain identical to consented grant.
+        // Key slot fallback (Primary -> Backup 1 -> Backup 2) within the same provider/model is permitted.
+        val currentConfig = aiProviderManager.config.value
+        if (currentConfig.providerIdKey != grant.providerIdKey ||
+            currentConfig.modelId != grant.modelId
+        ) {
+            return BuiltInToolResult.Failure(
+                failureCode = WorkflowFailureCode.CLOUD_CONSENT_STALE,
+                userMessage = "Active AI provider or model changed after consent was granted; re-confirmation required."
+            )
+        }
 
         val request = AiRequest(
             systemInstruction = ImmutableSecurityKernel.TRUSTED_WORKFLOW_SYSTEM_INSTRUCTION,
@@ -311,5 +344,19 @@ class AiReasonTool(
 
     companion object {
         const val TOOL_ID = "ai.reason"
+
+        fun buildUserEnvelope(
+            capabilityId: String,
+            taskPrompt: String,
+            untrustedInstruction: String
+        ): String {
+            return ImmutableSecurityKernel.encodeUntrustedAiUserEnvelope(
+                capabilityId = capabilityId,
+                untrustedTaskInstruction = untrustedInstruction,
+                minimizedContextFields = mapOf(
+                    "taskPrompt" to ManifestScalarValue.Str(taskPrompt)
+                )
+            )
+        }
     }
 }
