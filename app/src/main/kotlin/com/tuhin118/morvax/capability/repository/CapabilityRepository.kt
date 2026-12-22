@@ -390,7 +390,7 @@ class CapabilityRepository(
                 val oldFile = runCatching {
                     resolveContainedFile(existing.manifestRelPath, activeDir)
                 }.getOrNull()
-                if (oldFile == null || !oldFile.exists() || safeDeleteFile(oldFile)) {
+                if (oldFile != null && (!oldFile.exists() || safeDeleteFile(oldFile))) {
                     deleteJournalRowSafely(opId)
                 }
             }
@@ -457,7 +457,7 @@ class CapabilityRepository(
             val targetFile = runCatching {
                 resolveContainedFile(existing.manifestRelPath, activeDir)
             }.getOrNull()
-            if (targetFile == null || !targetFile.exists() || safeDeleteFile(targetFile)) {
+            if (targetFile != null && (!targetFile.exists() || safeDeleteFile(targetFile))) {
                 deleteJournalRowSafely(opId)
             }
             true
@@ -734,9 +734,16 @@ class CapabilityRepository(
         }
     }
 
+    /**
+     * Deletes [relPath] only if it is non-null, non-blank, and safely contained inside [expectedDir].
+     * - Returns `true` when [relPath] is `null` (no path recorded for that stage) or file is confirmed absent/deleted.
+     * - Returns `false` if a non-null [relPath] is blank, invalid/unsafe (escapes [expectedDir]), or deletion fails,
+     *   ensuring callers treat it as a recovery failure and retain the journal entry.
+     */
     private fun deleteRelFileIfExists(relPath: String?, expectedDir: File): Boolean {
-        if (relPath.isNullOrBlank()) return true
-        val file = runCatching { resolveContainedFile(relPath, expectedDir) }.getOrNull() ?: return true
+        if (relPath == null) return true
+        if (relPath.isBlank()) return false
+        val file = runCatching { resolveContainedFile(relPath, expectedDir) }.getOrNull() ?: return false
         return !file.exists() || safeDeleteFile(file)
     }
 
