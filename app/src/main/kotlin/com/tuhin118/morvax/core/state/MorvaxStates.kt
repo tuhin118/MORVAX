@@ -10,6 +10,7 @@ import com.tuhin118.morvax.ai.model.ProviderStatusSnapshot
 import com.tuhin118.morvax.ai.model.ProviderVaultHealth
 import com.tuhin118.morvax.capability.model.ApprovalScope
 import com.tuhin118.morvax.capability.model.CapabilitySummary
+import com.tuhin118.morvax.capability.model.CloudConsentGrant
 import com.tuhin118.morvax.capability.model.CloudTransferDisclosure
 import com.tuhin118.morvax.capability.model.PermissionRequirement
 import com.tuhin118.morvax.capability.model.WorkflowRunRecord
@@ -136,6 +137,8 @@ sealed interface MorvaxControlEvent {
         val cloudConsentGranted: Boolean
     ) : MorvaxControlEvent
     data object CancelPendingWorkflowRun : MorvaxControlEvent
+    data class ApprovePendingCloudConsent(val grant: CloudConsentGrant) : MorvaxControlEvent
+    data class DeclinePendingCloudConsent(val runId: String, val stepId: String) : MorvaxControlEvent
     data object CancelActiveWorkflow : MorvaxControlEvent
     data object DismissCapabilityFeedback : MorvaxControlEvent
     data object DismissChatSuggestion : MorvaxControlEvent
