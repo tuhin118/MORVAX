@@ -30,6 +30,7 @@ import com.tuhin118.morvax.workflow.verifier.VerificationOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -84,7 +85,7 @@ class WorkflowRuntime(
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val singleActiveWorkflowGate = AtomicBoolean(false)
     private val activeRunningCapabilityId = AtomicReference<String?>(null)
-    private var activeRunJob: Job? = null
+    private val activeRunJob = AtomicReference<Job?>(null)
 
     private val pendingCloudDecisionMutex = Mutex()
     private var pendingCloudDecision: PendingCloudConsentSlot? = null
@@ -246,7 +247,10 @@ class WorkflowRuntime(
             }
 
             val lease = acquiredLease!!
-            val job = runtimeScope.launch {
+            // Create LAZY job so activeRunJob assignment and invokeOnCompletion registration
+            // complete atomically BEFORE execution or completion can occur.
+            val job = runtimeScope.launch(start = CoroutineStart.LAZY) {
+                val selfJob = coroutineContext[Job]
                 try {
                     runWorkflowInternal(
                         plan = plan,
@@ -256,6 +260,9 @@ class WorkflowRuntime(
                     )
                 } finally {
                     withContext(NonCancellable) {
+                        if (selfJob != null) {
+                            activeRunJob.compareAndSet(selfJob, null)
+                        }
                         if (leaseReleased.compareAndSet(false, true)) {
                             capabilityRegistry.releaseExecutionLease(lease)
                         }
@@ -264,11 +271,14 @@ class WorkflowRuntime(
                     }
                 }
             }
+
             launched = true
-            activeRunJob = if (job.isActive) job else null
+            activeRunJob.set(job)
             job.invokeOnCompletion {
-                activeRunJob = null
+                // Ownership-safe cleanup: clears activeRunJob ONLY if it still points to this Job.
+                activeRunJob.compareAndSet(job, null)
                 if (leaseReleased.compareAndSet(false, true)) {
+                    // Fallback when Job is cancelled before entering coroutine body.
                     activeRunningCapabilityId.set(null)
                     runtimeScope.launch(NonCancellable) {
                         capabilityRegistry.releaseExecutionLease(lease)
@@ -276,6 +286,7 @@ class WorkflowRuntime(
                     }
                 }
             }
+            job.start()
             return true
         } finally {
             if (!launched) {
@@ -292,7 +303,7 @@ class WorkflowRuntime(
     }
 
     fun cancelActiveRun() {
-        activeRunJob?.cancel()
+        activeRunJob.get()?.cancel()
     }
 
     private suspend fun runWorkflowInternal(
