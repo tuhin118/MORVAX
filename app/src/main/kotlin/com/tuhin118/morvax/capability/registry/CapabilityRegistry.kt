@@ -26,11 +26,14 @@ import com.tuhin118.morvax.capability.validation.JsonCanonicalizer
 import com.tuhin118.morvax.capability.validation.PackageValidationResult
 import com.tuhin118.morvax.capability.validation.PackageValidator
 import com.tuhin118.morvax.capability.validation.SemVer
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 sealed interface CapabilityImportOutcome {
     data class Imported(val summary: CapabilitySummary) : CapabilityImportOutcome
@@ -56,6 +59,19 @@ sealed interface CapabilityVerifyOutcome {
     data class Rejected(val code: WorkflowFailureCode, val message: String) : CapabilityVerifyOutcome
 }
 
+data class CapabilityExecutionLease(
+    val leaseId: String,
+    val runId: String,
+    val capabilityId: String,
+    val expectedVersion: String,
+    val expectedSha256: String
+)
+
+sealed interface ExecutionLeaseResult {
+    data class Acquired(val lease: CapabilityExecutionLease) : ExecutionLeaseResult
+    data class Rejected(val code: WorkflowFailureCode, val message: String) : ExecutionLeaseResult
+}
+
 class CapabilityRegistry(
     private val repository: CapabilityRepository,
     private val packageValidator: PackageValidator,
@@ -66,6 +82,7 @@ class CapabilityRegistry(
 
     private val registryMutex = Mutex()
     private val loadedSummariesById = linkedMapOf<String, CapabilitySummary>()
+    private val activeLeasesByCapabilityId = linkedMapOf<String, CapabilityExecutionLease>()
 
     private val _capabilities = MutableStateFlow<List<CapabilitySummary>>(emptyList())
     val capabilities: StateFlow<List<CapabilitySummary>> = _capabilities.asStateFlow()
@@ -136,35 +153,87 @@ class CapabilityRegistry(
         expectedSha256: String
     ): CapabilityVerifyOutcome {
         val current = getCapability(capabilityId)
-            ?: return CapabilityVerifyOutcome.Rejected(
-                WorkflowFailureCode.CAPABILITY_NOT_FOUND,
-                "Capability '$capabilityId' is no longer registered."
-            )
-        if (current.status == CapabilityStatus.QUARANTINED_CORRUPTED) {
-            return CapabilityVerifyOutcome.Rejected(
-                WorkflowFailureCode.CAPABILITY_QUARANTINED,
-                "Capability '${current.name}' is quarantined due to integrity mismatch."
+        return evaluateCapabilityMatch(current, capabilityId, expectedVersion, expectedSha256)
+    }
+
+    /**
+     * Atomically verifies capability state (ACTIVE, compatible, version, SHA-256) and acquires
+     * an execution lease under [registryMutex] so DISABLE, REMOVE, or UPGRADE cannot race with
+     * workflow admission. Works identically for both built-in and imported capabilities.
+     */
+    suspend fun tryAcquireExecutionLease(
+        runId: String,
+        capabilityId: String,
+        expectedVersion: String,
+        expectedSha256: String
+    ): ExecutionLeaseResult {
+        return registryMutex.withLock {
+            if (activeLeasesByCapabilityId.isNotEmpty()) {
+                return@withLock ExecutionLeaseResult.Rejected(
+                    code = WorkflowFailureCode.CONCURRENT_WORKFLOW_ACTIVE,
+                    message = "Another workflow execution is already active."
+                )
+            }
+
+            val current = loadedSummariesById[capabilityId]
+            when (val match = evaluateCapabilityMatch(current, capabilityId, expectedVersion, expectedSha256)) {
+                is CapabilityVerifyOutcome.Rejected -> {
+                    ExecutionLeaseResult.Rejected(match.code, match.message)
+                }
+                is CapabilityVerifyOutcome.ActiveAndMatching -> {
+                    val lease = CapabilityExecutionLease(
+                        leaseId = UUID.randomUUID().toString(),
+                        runId = runId,
+                        capabilityId = capabilityId,
+                        expectedVersion = expectedVersion,
+                        expectedSha256 = expectedSha256
+                    )
+                    activeLeasesByCapabilityId[capabilityId] = lease
+                    ExecutionLeaseResult.Acquired(lease)
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies under [registryMutex] that [lease] is still the active lease for the capability
+     * and that the capability remains ACTIVE, compatible, and unchanged.
+     */
+    suspend fun verifyExecutionLease(lease: CapabilityExecutionLease): CapabilityVerifyOutcome {
+        return registryMutex.withLock {
+            val activeLease = activeLeasesByCapabilityId[lease.capabilityId]
+            if (activeLease == null ||
+                activeLease.leaseId != lease.leaseId ||
+                activeLease.runId != lease.runId
+            ) {
+                return@withLock CapabilityVerifyOutcome.Rejected(
+                    code = WorkflowFailureCode.CAPABILITY_MODIFIED_CONCURRENTLY,
+                    message = "Execution lease for '${lease.capabilityId}' is no longer valid."
+                )
+            }
+            val current = loadedSummariesById[lease.capabilityId]
+            evaluateCapabilityMatch(
+                current = current,
+                capabilityId = lease.capabilityId,
+                expectedVersion = lease.expectedVersion,
+                expectedSha256 = lease.expectedSha256
             )
         }
-        if (current.status != CapabilityStatus.ACTIVE) {
-            return CapabilityVerifyOutcome.Rejected(
-                WorkflowFailureCode.CAPABILITY_NOT_ACTIVE,
-                "Capability '${current.name}' is ${current.status.name}; execution blocked."
-            )
+    }
+
+    /**
+     * Releases [lease] under [NonCancellable] so cancellation or exception never leaves
+     * the capability locked against future mutations or runs.
+     */
+    suspend fun releaseExecutionLease(lease: CapabilityExecutionLease) {
+        withContext(NonCancellable) {
+            registryMutex.withLock {
+                val activeLease = activeLeasesByCapabilityId[lease.capabilityId]
+                if (activeLease != null && activeLease.leaseId == lease.leaseId) {
+                    activeLeasesByCapabilityId.remove(lease.capabilityId)
+                }
+            }
         }
-        if (!current.isCompatibleWithDeviceSdk) {
-            return CapabilityVerifyOutcome.Rejected(
-                WorkflowFailureCode.CAPABILITY_INCOMPATIBLE,
-                "Capability '${current.name}' is incompatible with this device."
-            )
-        }
-        if (current.version != expectedVersion || current.sha256Digest != expectedSha256) {
-            return CapabilityVerifyOutcome.Rejected(
-                WorkflowFailureCode.CAPABILITY_MODIFIED_CONCURRENTLY,
-                "Capability '${current.name}' changed since workflow plan was created; re-confirm and run again."
-            )
-        }
-        return CapabilityVerifyOutcome.ActiveAndMatching(current)
     }
 
     suspend fun refreshRunHistory() {
@@ -196,7 +265,7 @@ class CapabilityRegistry(
                     )
                 }
 
-                if (isCapabilityActivelyRunning(existing.id)) {
+                if (isCapabilityLockedByExecutionLocked(existing.id)) {
                     return@withLock CapabilityImportOutcome.Rejected(
                         failureCode = ValidationFailureCode.UPGRADE_CONFIRMATION_REQUIRED,
                         userMessage = "Cannot upgrade '${existing.name}' while it is actively running. Cancel the workflow first."
@@ -284,6 +353,11 @@ class CapabilityRegistry(
             if (current.source == CapabilitySource.BUILT_IN) {
                 return@withLock CapabilityMutationOutcome.Failure("Built-in capabilities are always active.")
             }
+            if (isCapabilityLockedByExecutionLocked(capabilityId)) {
+                return@withLock CapabilityMutationOutcome.Failure(
+                    "Cannot modify '${current.name}' while a workflow run is active."
+                )
+            }
             if (!current.isCompatibleWithDeviceSdk || current.status == CapabilityStatus.INCOMPATIBLE) {
                 return@withLock CapabilityMutationOutcome.Failure(
                     "Capability requires Android SDK ${current.minAndroidSdk} or newer (current: ${Build.VERSION.SDK_INT})."
@@ -311,7 +385,7 @@ class CapabilityRegistry(
             if (current.source == CapabilitySource.BUILT_IN) {
                 return@withLock CapabilityMutationOutcome.Failure("Built-in capability cannot be disabled.")
             }
-            if (isCapabilityActivelyRunning(capabilityId)) {
+            if (isCapabilityLockedByExecutionLocked(capabilityId)) {
                 return@withLock CapabilityMutationOutcome.Failure(
                     "Cannot disable '${current.name}' while a workflow run is active; cancel the run first."
                 )
@@ -337,7 +411,7 @@ class CapabilityRegistry(
             if (current.source == CapabilitySource.BUILT_IN) {
                 return@withLock CapabilityMutationOutcome.Failure("Built-in capabilities cannot be removed.")
             }
-            if (isCapabilityActivelyRunning(capabilityId)) {
+            if (isCapabilityLockedByExecutionLocked(capabilityId)) {
                 return@withLock CapabilityMutationOutcome.Failure(
                     "Cannot remove '${current.name}' while a workflow run is active; cancel the run first."
                 )
@@ -351,6 +425,50 @@ class CapabilityRegistry(
             auditLogger.logCapabilityRemoved(capabilityId)
             CapabilityMutationOutcome.Success("${current.name} removed.")
         }
+    }
+
+    private fun isCapabilityLockedByExecutionLocked(capabilityId: String): Boolean {
+        return activeLeasesByCapabilityId.containsKey(capabilityId) ||
+            isCapabilityActivelyRunning(capabilityId)
+    }
+
+    private fun evaluateCapabilityMatch(
+        current: CapabilitySummary?,
+        capabilityId: String,
+        expectedVersion: String,
+        expectedSha256: String
+    ): CapabilityVerifyOutcome {
+        if (current == null) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_NOT_FOUND,
+                "Capability '$capabilityId' is no longer registered."
+            )
+        }
+        if (current.status == CapabilityStatus.QUARANTINED_CORRUPTED) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_QUARANTINED,
+                "Capability '${current.name}' is quarantined due to integrity mismatch."
+            )
+        }
+        if (current.status != CapabilityStatus.ACTIVE) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_NOT_ACTIVE,
+                "Capability '${current.name}' is ${current.status.name}; execution blocked."
+            )
+        }
+        if (!current.isCompatibleWithDeviceSdk) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_INCOMPATIBLE,
+                "Capability '${current.name}' is incompatible with this device."
+            )
+        }
+        if (current.version != expectedVersion || current.sha256Digest != expectedSha256) {
+            return CapabilityVerifyOutcome.Rejected(
+                WorkflowFailureCode.CAPABILITY_MODIFIED_CONCURRENTLY,
+                "Capability '${current.name}' changed since workflow plan was created; re-confirm and run again."
+            )
+        }
+        return CapabilityVerifyOutcome.ActiveAndMatching(current)
     }
 
     private fun publishLocked() {
