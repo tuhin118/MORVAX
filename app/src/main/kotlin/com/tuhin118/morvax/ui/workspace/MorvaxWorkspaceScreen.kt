@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.tuhin118.morvax.ai.model.AiBounds
 import com.tuhin118.morvax.capability.model.CapabilityBounds
 import com.tuhin118.morvax.capability.model.CapabilityStatus
+import com.tuhin118.morvax.capability.model.WorkflowRunState
 import com.tuhin118.morvax.capability.model.WorkflowSuggestion
 import com.tuhin118.morvax.core.state.AiErrorUiState
 import com.tuhin118.morvax.core.state.IntentUiSnapshot
@@ -66,6 +67,7 @@ import com.tuhin118.morvax.core.state.MorvaxControlEvent
 import com.tuhin118.morvax.core.state.MorvaxWorkspaceUiState
 import com.tuhin118.morvax.data.model.MessageRole
 import com.tuhin118.morvax.ui.capability.CapabilityManagerSheet
+import com.tuhin118.morvax.ui.capability.CloudConsentPayloadDialog
 import com.tuhin118.morvax.ui.components.DarkGlassCard
 import com.tuhin118.morvax.ui.components.MessageBubbleCard
 import com.tuhin118.morvax.ui.components.MorvaxAiCoreStage
@@ -153,7 +155,7 @@ fun MorvaxWorkspaceScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             TopTelemetryBar(
                 connectionMode = uiState.connectionMode,
-                profileLabel = "${uiState.activeAiProvider.providerId.name} • ${motionConfig.effectiveProfile.name}",
+                profileLabel = "${uiState.activeAiProvider.providerIdKey} • ${motionConfig.effectiveProfile.name}",
                 onOpenSettings = {
                     onEvent(MorvaxControlEvent.RefreshSystemInfo)
                     showSettingsSheet = true
@@ -182,6 +184,7 @@ fun MorvaxWorkspaceScreen(
                 if (uiState.messages.isEmpty()) {
                     EmptyWorkspaceWelcomeCard(
                         hasUsableKey = uiState.activeAiProvider.hasUsableKey,
+                        providerName = uiState.activeAiProvider.providerDisplayName,
                         modelId = uiState.activeAiProvider.modelId,
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -201,7 +204,7 @@ fun MorvaxWorkspaceScreen(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 if (message.role == MessageRole.ASSISTANT_AI) {
                                     Text(
-                                        text = "AI RESPONSE • ${message.activityTag}",
+                                        text = "${message.activityTag} • AI",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.neonGreen,
                                         modifier = Modifier.padding(start = 16.dp, top = 4.dp)
@@ -285,6 +288,23 @@ fun MorvaxWorkspaceScreen(
                 },
                 onDismiss = { showCapabilitySheet = false }
             )
+        } else {
+            uiState.capabilityState.activeRun.pendingCloudConsent?.let { cloudReq ->
+                CloudConsentPayloadDialog(
+                    request = cloudReq,
+                    onApprove = { grant ->
+                        onEvent(MorvaxControlEvent.ApprovePendingCloudConsent(grant))
+                    },
+                    onDecline = {
+                        onEvent(
+                            MorvaxControlEvent.DeclinePendingCloudConsent(
+                                runId = cloudReq.runId,
+                                stepId = cloudReq.stepId
+                            )
+                        )
+                    }
+                )
+            }
         }
     }
 }
@@ -314,12 +334,12 @@ private fun CapabilityQuickStrip(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = if (isWorkflowRunning) "WORKFLOW RUNNING" else "CAPABILITIES & WORKFLOWS",
+            text = if (isWorkflowRunning) "WORKFLOW ACTIVE" else "CAPABILITIES",
             style = MorvaxTelemetryLabelStyle,
             color = if (isWorkflowRunning) colors.accentCyan else colors.neonGreen
         )
         Text(
-            text = "$activeCount/$totalCount ACTIVE • OPEN",
+            text = "$activeCount/$totalCount ACTIVE",
             style = MaterialTheme.typography.labelSmall,
             color = colors.textSecondary
         )
@@ -333,12 +353,14 @@ private fun ActiveWorkflowStatusBanner(
     onInspect: () -> Unit
 ) {
     val colors = LocalMorvaxColors.current
+    val isAwaitingApproval = snapshot.state == WorkflowRunState.AWAITING_APPROVAL
+    val borderColor = if (isAwaitingApproval) colors.warningAmber else colors.accentCyan
     DarkGlassCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
             .clickable(onClick = onInspect),
-        borderColor = colors.accentCyan
+        borderColor = borderColor
     ) {
         Row(
             modifier = Modifier
@@ -351,7 +373,7 @@ private fun ActiveWorkflowStatusBanner(
                 Text(
                     text = "${snapshot.capabilityName ?: snapshot.capabilityId} • ${snapshot.state.name}",
                     style = MorvaxTelemetryLabelStyle,
-                    color = colors.accentCyan
+                    color = borderColor
                 )
                 Text(
                     text = "Step ${snapshot.currentStepIndex} of ${snapshot.totalSteps}",
@@ -381,7 +403,7 @@ private fun WorkflowSuggestionBanner(
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Text(
-                text = "SUGGESTED CAPABILITY: ${suggestion.capabilityName}",
+                text = "CAPABILITY: ${suggestion.capabilityName}",
                 style = MorvaxTelemetryLabelStyle,
                 color = colors.neonGreen
             )
@@ -407,7 +429,7 @@ private fun WorkflowSuggestionBanner(
                         contentColor = colors.deepBackground
                     )
                 ) {
-                    Text("Review & Run")
+                    Text("Review")
                 }
             }
         }
@@ -417,6 +439,7 @@ private fun WorkflowSuggestionBanner(
 @Composable
 private fun EmptyWorkspaceWelcomeCard(
     hasUsableKey: Boolean,
+    providerName: String,
     modelId: String,
     modifier: Modifier = Modifier
 ) {
@@ -424,21 +447,15 @@ private fun EmptyWorkspaceWelcomeCard(
     DarkGlassCard(modifier = modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = "MORVAX // UNIFIED AI INTERFACE",
+                text = "MORVAX",
                 style = MorvaxTelemetryLabelStyle,
                 color = colors.neonGreen
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "System ready for conversation, diagnostics, and approved workflows.",
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.textPrimary
-            )
             Spacer(modifier = Modifier.height(6.dp))
             val statusSummary = if (hasUsableKey) {
-                "Google Gemini ($modelId) is configured. Send a message, type /status, or open Capabilities & Workflows above."
+                "$providerName ($modelId) ready. Use /status for diagnostics or open Capabilities to run workflows."
             } else {
-                "Open Settings to configure API keys, or open Capabilities & Workflows above to run local diagnostics without an API key."
+                "Configure an API key in Settings, or run local diagnostics from Capabilities."
             }
             Text(
                 text = statusSummary,
@@ -566,7 +583,7 @@ private fun UnifiedInputDock(
                     maxLines = 4,
                     placeholder = {
                         Text(
-                            text = "Ask MORVAX or type /status...",
+                            text = "Command or /status...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary
                         )
