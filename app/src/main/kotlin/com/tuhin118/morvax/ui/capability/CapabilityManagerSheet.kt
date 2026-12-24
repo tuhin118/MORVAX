@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,7 +48,10 @@ import com.tuhin118.morvax.capability.model.ApprovalScope
 import com.tuhin118.morvax.capability.model.CapabilitySource
 import com.tuhin118.morvax.capability.model.CapabilityStatus
 import com.tuhin118.morvax.capability.model.CapabilitySummary
+import com.tuhin118.morvax.capability.model.CloudConsentGrant
+import com.tuhin118.morvax.capability.model.ManifestScalarValue
 import com.tuhin118.morvax.capability.model.ParameterSpec
+import com.tuhin118.morvax.capability.model.PendingCloudConsentRequest
 import com.tuhin118.morvax.capability.model.SkillManifest
 import com.tuhin118.morvax.capability.model.WorkflowManifest
 import com.tuhin118.morvax.capability.model.WorkflowRunState
@@ -96,7 +100,7 @@ fun CapabilityManagerSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "CAPABILITY & WORKFLOW RUNTIME",
+                    text = "CAPABILITIES & WORKFLOWS",
                     style = MaterialTheme.typography.titleSmall,
                     color = colors.neonGreen
                 )
@@ -124,13 +128,13 @@ fun CapabilityManagerSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "IMPORT SKILL OR WORKFLOW (JSON)",
+                                text = "IMPORT PACKAGE (JSON)",
                                 style = MorvaxTelemetryLabelStyle,
                                 color = colors.neonGreen
                             )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "Strict JSON only (max 64 KB). Imported packages start as PENDING_APPROVAL and never auto-execute.",
+                                text = "JSON manifests up to 64 KB. Imported capabilities start in PENDING_APPROVAL.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = colors.textSecondary
                             )
@@ -176,7 +180,7 @@ fun CapabilityManagerSheet(
             if (activeRun.runId != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "ACTIVE / LAST WORKFLOW RUN",
+                    text = "WORKFLOW EXECUTION",
                     style = MorvaxTelemetryLabelStyle,
                     color = colors.neonGreen
                 )
@@ -186,8 +190,8 @@ fun CapabilityManagerSheet(
                     WorkflowRunState.RUNNING,
                     WorkflowRunState.VALIDATING,
                     WorkflowRunState.VERIFYING,
-                    WorkflowRunState.AWAITING_APPROVAL,
                     WorkflowRunState.CREATED -> colors.accentCyan
+                    WorkflowRunState.AWAITING_APPROVAL,
                     WorkflowRunState.CANCELLED,
                     WorkflowRunState.TIMED_OUT -> colors.warningAmber
                     WorkflowRunState.VERIFICATION_FAILED,
@@ -256,7 +260,7 @@ fun CapabilityManagerSheet(
 
             // 3. Installed Capabilities List
             Text(
-                text = "CAPABILITIES (${capState.capabilities.size})",
+                text = "INSTALLED (${capState.capabilities.size})",
                 style = MorvaxTelemetryLabelStyle,
                 color = colors.neonGreen
             )
@@ -285,7 +289,7 @@ fun CapabilityManagerSheet(
             if (capState.recentRuns.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "RECENT WORKFLOW HISTORY (${capState.recentRuns.size})",
+                    text = "RECENT RUNS (${capState.recentRuns.size})",
                     style = MorvaxTelemetryLabelStyle,
                     color = colors.neonGreen
                 )
@@ -335,11 +339,11 @@ fun CapabilityManagerSheet(
         AlertDialog(
             onDismissRequest = { onEvent(MorvaxControlEvent.CancelPendingUpgrade) },
             containerColor = colors.surfaceDark,
-            title = { Text("Upgrade Capability Package?", color = colors.neonGreen) },
+            title = { Text("Upgrade Package?", color = colors.neonGreen) },
             text = {
                 Text(
-                    text = "Upgrade '${upgrade.capabilityId}' from v${upgrade.currentVersion} to v${upgrade.newVersion}?\n\n" +
-                        "All previous version approvals will be invalidated and the upgraded package will start as PENDING_APPROVAL.",
+                    text = "Update '${upgrade.capabilityId}' from v${upgrade.currentVersion} to v${upgrade.newVersion}?\n\n" +
+                        "Existing approvals will be cleared and the new version will require activation.",
                     color = colors.textSecondary
                 )
             },
@@ -350,7 +354,7 @@ fun CapabilityManagerSheet(
                         containerColor = colors.neonGreen,
                         contentColor = colors.deepBackground
                     )
-                ) { Text("Confirm Upgrade") }
+                ) { Text("Upgrade") }
             },
             dismissButton = {
                 TextButton(onClick = { onEvent(MorvaxControlEvent.CancelPendingUpgrade) }) {
@@ -368,7 +372,7 @@ fun CapabilityManagerSheet(
             title = { Text("Remove ${target.name}?", color = colors.textPrimary) },
             text = {
                 Text(
-                    text = "This removes the imported package '${target.id}' (v${target.version}) and all version-bound approvals.",
+                    text = "Removes '${target.id}' (v${target.version}) and its stored approvals.",
                     color = colors.textSecondary
                 )
             },
@@ -401,7 +405,7 @@ fun CapabilityManagerSheet(
         )
     }
 
-    // Workflow Run Confirmation + Permissions + Cloud Data Consent Dialog
+    // Pre-run Workflow Confirmation + Permissions + Cloud Disclosure Dialog
     capState.pendingRunConfirmation?.let { confirmUi ->
         WorkflowRunConsentDialog(
             confirmUi = confirmUi,
@@ -416,6 +420,188 @@ fun CapabilityManagerSheet(
             onCancel = { onEvent(MorvaxControlEvent.CancelPendingWorkflowRun) }
         )
     }
+
+    // Pre-dispatch Exact Untruncated Payload Cloud Consent Dialog
+    capState.activeRun.pendingCloudConsent?.let { cloudReq ->
+        CloudConsentPayloadDialog(
+            request = cloudReq,
+            onApprove = { grant ->
+                onEvent(MorvaxControlEvent.ApprovePendingCloudConsent(grant))
+            },
+            onDecline = {
+                onEvent(
+                    MorvaxControlEvent.DeclinePendingCloudConsent(
+                        runId = cloudReq.runId,
+                        stepId = cloudReq.stepId
+                    )
+                )
+            }
+        )
+    }
+}
+
+@Composable
+fun CloudConsentPayloadDialog(
+    request: PendingCloudConsentRequest,
+    onApprove: (CloudConsentGrant) -> Unit,
+    onDecline: () -> Unit
+) {
+    val colors = LocalMorvaxColors.current
+    var confirmed by remember(request.runId, request.stepId, request.payloadSha256) {
+        mutableStateOf(false)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDecline,
+        containerColor = colors.surfaceDark,
+        title = {
+            Text(
+                text = "Approve Cloud AI Transfer",
+                color = colors.warningAmber
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = "${request.capabilityName} (${request.capabilityId} v${request.capabilityVersion})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colors.textPrimary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Provider: ${request.providerDisplayName} (${request.modelId})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = "Run: ${request.runId.take(8)} • Step: ${request.stepId}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+                Text(
+                    text = "Package SHA-256: ${request.capabilitySha256.take(16)}...",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+                Text(
+                    text = "Payload: ${request.payloadBytes} bytes • SHA-256: ${request.payloadSha256.take(16)}...",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.accentCyan
+                )
+                Text(
+                    text = "Fields: ${if (request.dataFieldsIncluded.isEmpty()) "None" else request.dataFieldsIncluded.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "TRUSTED SYSTEM INSTRUCTION",
+                    style = MorvaxTelemetryLabelStyle,
+                    color = colors.neonGreen
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 110.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.deepBackground)
+                        .border(1.dp, colors.borderDim, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = request.exactSystemInstructionSummary,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "EXACT FULL USER PAYLOAD",
+                    style = MorvaxTelemetryLabelStyle,
+                    color = colors.warningAmber
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.deepBackground)
+                        .border(1.dp, colors.warningAmber.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = request.exactFullUserPayload,
+                        style = MorvaxTelemetryValueStyle,
+                        color = colors.textPrimary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { confirmed = !confirmed },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = confirmed,
+                        onCheckedChange = { confirmed = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = colors.neonGreen,
+                            checkmarkColor = colors.deepBackground,
+                            uncheckedColor = colors.textSecondary
+                        )
+                    )
+                    Text(
+                        text = "Approve sending this exact payload to ${request.providerDisplayName} (${request.modelId}) for this step.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textPrimary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onApprove(
+                        CloudConsentGrant(
+                            runId = request.runId,
+                            stepId = request.stepId,
+                            capabilityId = request.capabilityId,
+                            capabilityVersion = request.capabilityVersion,
+                            capabilitySha256 = request.capabilitySha256,
+                            providerIdKey = request.providerIdKey,
+                            modelId = request.modelId,
+                            payloadSha256 = request.payloadSha256,
+                            memoryContentConsented = request.includesPersonalMemory
+                        )
+                    )
+                },
+                enabled = confirmed,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.neonGreen,
+                    contentColor = colors.deepBackground
+                )
+            ) {
+                Text("Approve & Send")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDecline) {
+                Text("Decline", color = colors.errorRed)
+            }
+        }
+    )
 }
 
 @Composable
@@ -439,15 +625,15 @@ private fun CapabilityItemCard(
     }
 
     val integrityText = when {
-        isBuiltIn -> "Built-in Immutable"
+        isBuiltIn -> "Built-in"
         cap.status == CapabilityStatus.QUARANTINED_CORRUPTED -> "CORRUPTED (Quarantined)"
-        else -> "SHA-256 Verified (Integrity Only)"
+        else -> "SHA-256 Verified"
     }
 
     val compatText = if (cap.isCompatibleWithDeviceSdk) {
-        "Compatible (Min SDK ${cap.minAndroidSdk})"
+        "SDK ${cap.minAndroidSdk}+"
     } else {
-        "Incompatible (Needs SDK ${cap.minAndroidSdk})"
+        "Requires SDK ${cap.minAndroidSdk}"
     }
 
     DarkGlassCard(
@@ -488,7 +674,7 @@ private fun CapabilityItemCard(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Compatibility: $compatText | Integrity: $integrityText",
+                text = "$compatText • $integrityText",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.textSecondary
             )
@@ -562,9 +748,9 @@ private fun WorkflowInputDialog(
                 val def = spec.defaultValue
                 if (def != null) {
                     val str = when (def) {
-                        is com.tuhin118.morvax.capability.model.ManifestScalarValue.Str -> def.value
-                        is com.tuhin118.morvax.capability.model.ManifestScalarValue.IntVal -> def.value.toString()
-                        is com.tuhin118.morvax.capability.model.ManifestScalarValue.BoolVal -> def.value.toString()
+                        is ManifestScalarValue.Str -> def.value
+                        is ManifestScalarValue.IntVal -> def.value.toString()
+                        is ManifestScalarValue.BoolVal -> def.value.toString()
                     }
                     put(spec.name, str)
                 }
@@ -575,7 +761,7 @@ private fun WorkflowInputDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.surfaceDark,
-        title = { Text("Inputs for ${capability.name}", color = colors.neonGreen) },
+        title = { Text("Inputs: ${capability.name}", color = colors.neonGreen) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 specs.forEach { spec ->
@@ -630,7 +816,7 @@ private fun WorkflowRunConsentDialog(
     AlertDialog(
         onDismissRequest = onCancel,
         containerColor = colors.surfaceDark,
-        title = { Text("Confirm Workflow Execution", color = colors.neonGreen) },
+        title = { Text("Confirm Execution", color = colors.neonGreen) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 Text(
@@ -639,7 +825,7 @@ private fun WorkflowRunConsentDialog(
                     color = colors.textPrimary
                 )
                 Text(
-                    text = "Steps: ${confirmUi.totalSteps} | Max Timeout: ${confirmUi.totalTimeoutMs / 1000}s",
+                    text = "Steps: ${confirmUi.totalSteps} • Timeout: ${confirmUi.totalTimeoutMs / 1000}s",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary
                 )
@@ -647,7 +833,7 @@ private fun WorkflowRunConsentDialog(
                 if (confirmUi.lifecycleUncertainWarning) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Previous session approval expired when leaving foreground. Fresh approval is required.",
+                        text = "Previous session approval expired after leaving foreground. Re-approval required.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.warningAmber
                     )
@@ -656,7 +842,7 @@ private fun WorkflowRunConsentDialog(
                 if (hasMissingOs) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Missing Android OS permissions (grant in system settings first):",
+                        text = "Missing Android permissions (grant in system settings):",
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.errorRed
                     )
@@ -672,7 +858,7 @@ private fun WorkflowRunConsentDialog(
                 if (confirmUi.pendingApprovals.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Permissions Requested:",
+                        text = "PERMISSIONS REQUESTED",
                         style = MorvaxTelemetryLabelStyle,
                         color = colors.neonGreen
                     )
@@ -706,7 +892,7 @@ private fun WorkflowRunConsentDialog(
                             border = BorderStroke(1.dp, if (!isSession) colors.neonGreen else colors.borderDim)
                         ) {
                             Text(
-                                text = "Always (This Ver)",
+                                text = "Always (v${confirmUi.packageVersion})",
                                 color = if (!isSession) colors.neonGreen else colors.textSecondary
                             )
                         }
@@ -721,7 +907,7 @@ private fun WorkflowRunConsentDialog(
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
                             Text(
-                                text = "CLOUD AI DATA TRANSFER CONSENT",
+                                text = "CLOUD AI TRANSFER NOTICE",
                                 style = MorvaxTelemetryLabelStyle,
                                 color = colors.warningAmber
                             )
@@ -732,24 +918,24 @@ private fun WorkflowRunConsentDialog(
                                 color = colors.textPrimary
                             )
                             Text(
+                                text = "Capability: ${cloud.capabilityId} v${cloud.capabilityVersion} (${cloud.capabilitySha256.take(12)}...)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                            Text(
                                 text = "AI Steps: ${cloud.stepIdsUsingCloud.joinToString(", ")}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.textSecondary
                             )
                             Text(
-                                text = "Data Fields: ${if (cloud.dataFieldsIncluded.isEmpty()) "None" else cloud.dataFieldsIncluded.joinToString(", ")}",
+                                text = "Fields: ${if (cloud.dataFieldsIncluded.isEmpty()) "None" else cloud.dataFieldsIncluded.joinToString(", ")}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary
-                            )
-                            Text(
-                                text = "Purpose: ${cloud.transferPurpose}",
-                                style = MaterialTheme.typography.bodyMedium,
                                 color = colors.textSecondary
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Prompt Preview: ${cloud.finalPromptPreview}",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = cloud.transferPurpose,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = colors.textSecondary
                             )
                             Spacer(modifier = Modifier.height(6.dp))
@@ -769,7 +955,7 @@ private fun WorkflowRunConsentDialog(
                                     )
                                 )
                                 Text(
-                                    text = "I consent to this single-run Cloud AI data transfer.",
+                                    text = "I acknowledge Cloud AI usage (exact payload review will appear before dispatch).",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.textPrimary
                                 )
@@ -787,7 +973,7 @@ private fun WorkflowRunConsentDialog(
                     containerColor = colors.neonGreen,
                     contentColor = colors.deepBackground
                 )
-            ) { Text("Run Now") }
+            ) { Text("Run") }
         },
         dismissButton = {
             TextButton(onClick = onCancel) {
