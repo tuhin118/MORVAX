@@ -12,8 +12,10 @@ import com.tuhin118.morvax.capability.model.WorkflowRunRecord
 import com.tuhin118.morvax.capability.model.WorkflowRunState
 import com.tuhin118.morvax.capability.permission.CapabilityPermissionEvaluator
 import com.tuhin118.morvax.capability.permission.PermissionEvaluationResult
+import com.tuhin118.morvax.capability.registry.CapabilityExecutionLease
 import com.tuhin118.morvax.capability.registry.CapabilityRegistry
 import com.tuhin118.morvax.capability.registry.CapabilityVerifyOutcome
+import com.tuhin118.morvax.capability.registry.ExecutionLeaseResult
 import com.tuhin118.morvax.capability.repository.CapabilityRepository
 import com.tuhin118.morvax.capability.security.ImmutableSecurityKernel
 import com.tuhin118.morvax.capability.tools.AiReasonTool
@@ -114,104 +116,179 @@ class WorkflowRuntime(
         }
     }
 
-    fun executeApprovedPlan(
+    suspend fun executeApprovedPlan(
         plan: WorkflowExecutionPlan,
         userConfirmedExecution: Boolean,
         cloudTransferConsented: Boolean,
         memoryCloudConsentGranted: Boolean = false
     ): Boolean {
-        if (!userConfirmedExecution) {
-            _activeSnapshot.value = WorkflowRunUiSnapshot(
-                runId = plan.runId,
-                capabilityId = plan.capability.id,
-                capabilityName = plan.capability.name,
-                state = WorkflowRunState.CANCELLED,
-                totalSteps = plan.orderedSteps.size,
-                failureCode = WorkflowFailureCode.USER_DECLINED,
-                failureMessage = "Explicit user confirmation is required to execute this workflow."
-            )
-            return false
-        }
-
-        if (plan.cloudDisclosure != null && !cloudTransferConsented) {
-            _activeSnapshot.value = WorkflowRunUiSnapshot(
-                runId = plan.runId,
-                capabilityId = plan.capability.id,
-                capabilityName = plan.capability.name,
-                state = WorkflowRunState.CANCELLED,
-                totalSteps = plan.orderedSteps.size,
-                failureCode = WorkflowFailureCode.CLOUD_CONSENT_REQUIRED,
-                failureMessage = "Cloud AI data-transfer consent is required."
-            )
-            return false
-        }
-
-        when (
-            val verifyOutcome = capabilityRegistry.verifyActiveAndUnchanged(
-                capabilityId = plan.capability.id,
-                expectedVersion = plan.capability.version,
-                expectedSha256 = plan.capability.sha256Digest
-            )
-        ) {
-            is CapabilityVerifyOutcome.Rejected -> {
-                _activeSnapshot.value = WorkflowRunUiSnapshot(
-                    runId = plan.runId,
-                    capabilityId = plan.capability.id,
-                    capabilityName = plan.capability.name,
-                    state = WorkflowRunState.FAILED,
-                    totalSteps = plan.orderedSteps.size,
-                    failureCode = verifyOutcome.code,
-                    failureMessage = verifyOutcome.message
-                )
-                return false
-            }
-            is CapabilityVerifyOutcome.ActiveAndMatching -> Unit
-        }
-
-        val disclosure = plan.cloudDisclosure
-        if (disclosure != null) {
-            val currentConfig = aiProviderManager.config.value
-            if (currentConfig.providerIdKey != disclosure.providerIdKey ||
-                currentConfig.modelId != disclosure.modelId
-            ) {
-                _activeSnapshot.value = WorkflowRunUiSnapshot(
-                    runId = plan.runId,
-                    capabilityId = plan.capability.id,
-                    capabilityName = plan.capability.name,
-                    state = WorkflowRunState.FAILED,
-                    totalSteps = plan.orderedSteps.size,
-                    failureCode = WorkflowFailureCode.CLOUD_CONSENT_STALE,
-                    failureMessage = "Active AI provider or model changed after workflow plan was prepared; please confirm again."
-                )
-                return false
-            }
-        }
-
         if (!singleActiveWorkflowGate.compareAndSet(false, true)) {
             return false
         }
-        activeRunningCapabilityId.set(plan.capability.id)
 
-        val job = try {
-            runtimeScope.launch {
-                runWorkflowInternal(
-                    plan = plan,
-                    cloudTransferConsented = cloudTransferConsented,
-                    memoryCloudConsentGranted = memoryCloudConsentGranted
+        var launched = false
+        var acquiredLease: CapabilityExecutionLease? = null
+        val leaseReleased = AtomicBoolean(false)
+
+        try {
+            if (!userConfirmedExecution) {
+                _activeSnapshot.value = WorkflowRunUiSnapshot(
+                    runId = plan.runId,
+                    capabilityId = plan.capability.id,
+                    capabilityName = plan.capability.name,
+                    state = WorkflowRunState.CANCELLED,
+                    totalSteps = plan.orderedSteps.size,
+                    failureCode = WorkflowFailureCode.USER_DECLINED,
+                    failureMessage = "Explicit user confirmation is required to execute this workflow."
                 )
+                return false
             }
-        } catch (t: Throwable) {
-            activeRunningCapabilityId.set(null)
-            singleActiveWorkflowGate.set(false)
-            throw t
+
+            if (plan.cloudDisclosure != null && !cloudTransferConsented) {
+                _activeSnapshot.value = WorkflowRunUiSnapshot(
+                    runId = plan.runId,
+                    capabilityId = plan.capability.id,
+                    capabilityName = plan.capability.name,
+                    state = WorkflowRunState.CANCELLED,
+                    totalSteps = plan.orderedSteps.size,
+                    failureCode = WorkflowFailureCode.CLOUD_CONSENT_REQUIRED,
+                    failureMessage = "Cloud AI data-transfer consent is required."
+                )
+                return false
+            }
+
+            // Atomically verify ACTIVE status, compatibility, version, and SHA-256 digest while
+            // acquiring the exclusive execution lease in CapabilityRegistry.
+            when (
+                val leaseResult = capabilityRegistry.tryAcquireExecutionLease(
+                    runId = plan.runId,
+                    capabilityId = plan.capability.id,
+                    expectedVersion = plan.capability.version,
+                    expectedSha256 = plan.capability.sha256Digest
+                )
+            ) {
+                is ExecutionLeaseResult.Rejected -> {
+                    _activeSnapshot.value = WorkflowRunUiSnapshot(
+                        runId = plan.runId,
+                        capabilityId = plan.capability.id,
+                        capabilityName = plan.capability.name,
+                        state = WorkflowRunState.FAILED,
+                        totalSteps = plan.orderedSteps.size,
+                        failureCode = leaseResult.code,
+                        failureMessage = leaseResult.message
+                    )
+                    return false
+                }
+                is ExecutionLeaseResult.Acquired -> {
+                    acquiredLease = leaseResult.lease
+                    activeRunningCapabilityId.set(plan.capability.id)
+                }
+            }
+
+            val disclosure = plan.cloudDisclosure
+            if (disclosure != null) {
+                val currentConfig = aiProviderManager.config.value
+                if (currentConfig.providerIdKey != disclosure.providerIdKey ||
+                    currentConfig.modelId != disclosure.modelId
+                ) {
+                    _activeSnapshot.value = WorkflowRunUiSnapshot(
+                        runId = plan.runId,
+                        capabilityId = plan.capability.id,
+                        capabilityName = plan.capability.name,
+                        state = WorkflowRunState.FAILED,
+                        totalSteps = plan.orderedSteps.size,
+                        failureCode = WorkflowFailureCode.CLOUD_CONSENT_STALE,
+                        failureMessage = "Active AI provider or model changed after workflow plan was prepared; please confirm again."
+                    )
+                    return false
+                }
+            }
+
+            // Verify live OS permissions & MORVAX approvals before admitting execution.
+            when (permissionEvaluator.evaluateForExecution(plan.capability)) {
+                PermissionEvaluationResult.Granted -> Unit
+                is PermissionEvaluationResult.MissingOsPermissions -> {
+                    _activeSnapshot.value = WorkflowRunUiSnapshot(
+                        runId = plan.runId,
+                        capabilityId = plan.capability.id,
+                        capabilityName = plan.capability.name,
+                        state = WorkflowRunState.FAILED,
+                        totalSteps = plan.orderedSteps.size,
+                        failureCode = WorkflowFailureCode.PERMISSION_REQUIRED,
+                        failureMessage = "Required Android OS permission is not granted."
+                    )
+                    return false
+                }
+                is PermissionEvaluationResult.NeedsUserApproval -> {
+                    _activeSnapshot.value = WorkflowRunUiSnapshot(
+                        runId = plan.runId,
+                        capabilityId = plan.capability.id,
+                        capabilityName = plan.capability.name,
+                        state = WorkflowRunState.FAILED,
+                        totalSteps = plan.orderedSteps.size,
+                        failureCode = WorkflowFailureCode.PERMISSION_REQUIRED,
+                        failureMessage = "Required capability permission approval is missing or expired."
+                    )
+                    return false
+                }
+                PermissionEvaluationResult.LifecycleUncertainFailClosed -> {
+                    _activeSnapshot.value = WorkflowRunUiSnapshot(
+                        runId = plan.runId,
+                        capabilityId = plan.capability.id,
+                        capabilityName = plan.capability.name,
+                        state = WorkflowRunState.FAILED,
+                        totalSteps = plan.orderedSteps.size,
+                        failureCode = WorkflowFailureCode.PERMISSION_REVOKED,
+                        failureMessage = "Session permission invalidated because foreground state could not be confirmed."
+                    )
+                    return false
+                }
+            }
+
+            val lease = acquiredLease!!
+            val job = runtimeScope.launch {
+                try {
+                    runWorkflowInternal(
+                        plan = plan,
+                        lease = lease,
+                        cloudTransferConsented = cloudTransferConsented,
+                        memoryCloudConsentGranted = memoryCloudConsentGranted
+                    )
+                } finally {
+                    withContext(NonCancellable) {
+                        if (leaseReleased.compareAndSet(false, true)) {
+                            capabilityRegistry.releaseExecutionLease(lease)
+                        }
+                        activeRunningCapabilityId.set(null)
+                        singleActiveWorkflowGate.set(false)
+                    }
+                }
+            }
+            launched = true
+            activeRunJob = if (job.isActive) job else null
+            job.invokeOnCompletion {
+                activeRunJob = null
+                if (leaseReleased.compareAndSet(false, true)) {
+                    activeRunningCapabilityId.set(null)
+                    runtimeScope.launch(NonCancellable) {
+                        capabilityRegistry.releaseExecutionLease(lease)
+                        singleActiveWorkflowGate.set(false)
+                    }
+                }
+            }
+            return true
+        } finally {
+            if (!launched) {
+                withContext(NonCancellable) {
+                    val leaseToRelease = acquiredLease
+                    if (leaseToRelease != null && leaseReleased.compareAndSet(false, true)) {
+                        capabilityRegistry.releaseExecutionLease(leaseToRelease)
+                    }
+                    activeRunningCapabilityId.set(null)
+                    singleActiveWorkflowGate.set(false)
+                }
+            }
         }
-        activeRunJob = job
-        job.invokeOnCompletion {
-            activeRunJob = null
-            activeRunningCapabilityId.set(null)
-            singleActiveWorkflowGate.set(false)
-        }
-        return true
     }
 
     fun cancelActiveRun() {
@@ -220,6 +297,7 @@ class WorkflowRuntime(
 
     private suspend fun runWorkflowInternal(
         plan: WorkflowExecutionPlan,
+        lease: CapabilityExecutionLease,
         cloudTransferConsented: Boolean,
         memoryCloudConsentGranted: Boolean
     ) {
@@ -240,14 +318,8 @@ class WorkflowRuntime(
             _activeSnapshot.update { it.copy(state = WorkflowRunState.VALIDATING, pendingCloudConsent = null) }
             persistState(plan, WorkflowRunState.VALIDATING, 0, null, startedAt)
 
-            // Re-verify active status, version, and SHA-256 right before execution begins.
-            when (
-                val verifyPre = capabilityRegistry.verifyActiveAndUnchanged(
-                    capabilityId = plan.capability.id,
-                    expectedVersion = plan.capability.version,
-                    expectedSha256 = plan.capability.sha256Digest
-                )
-            ) {
+            // Re-verify execution lease, ACTIVE status, version, and SHA-256 right before starting.
+            when (val verifyPre = capabilityRegistry.verifyExecutionLease(lease)) {
                 is CapabilityVerifyOutcome.Rejected -> {
                     failRun(
                         plan = plan,
@@ -328,14 +400,8 @@ class WorkflowRuntime(
                 }
                 persistState(plan, WorkflowRunState.RUNNING, stepNumber, null, startedAt)
 
-                // Re-verify capability state, version, digest, and permissions before EVERY step.
-                when (
-                    val stepVerify = capabilityRegistry.verifyActiveAndUnchanged(
-                        capabilityId = plan.capability.id,
-                        expectedVersion = plan.capability.version,
-                        expectedSha256 = plan.capability.sha256Digest
-                    )
-                ) {
+                // Re-verify execution lease, capability state, version, digest, and permissions before EVERY step.
+                when (val stepVerify = capabilityRegistry.verifyExecutionLease(lease)) {
                     is CapabilityVerifyOutcome.Rejected -> {
                         throw WorkflowAbortException(
                             state = WorkflowRunState.FAILED,
@@ -375,6 +441,7 @@ class WorkflowRuntime(
                 val stepGrant: CloudConsentGrant? = if (tool.requiresCloudAi) {
                     requestAndVerifyPreDispatchCloudConsent(
                         plan = plan,
+                        lease = lease,
                         step = step,
                         stepNumber = stepNumber,
                         resolvedArgs = resolvedArgs,
@@ -549,6 +616,7 @@ class WorkflowRuntime(
 
     private suspend fun requestAndVerifyPreDispatchCloudConsent(
         plan: WorkflowExecutionPlan,
+        lease: CapabilityExecutionLease,
         step: PlannedStep,
         stepNumber: Int,
         resolvedArgs: Map<String, ManifestScalarValue>,
@@ -682,14 +750,8 @@ class WorkflowRuntime(
                     )
                 }
 
-                // Re-verify capability state, permissions, and active provider/model after user returns from consent prompt.
-                when (
-                    val postConsentVerify = capabilityRegistry.verifyActiveAndUnchanged(
-                        capabilityId = plan.capability.id,
-                        expectedVersion = plan.capability.version,
-                        expectedSha256 = plan.capability.sha256Digest
-                    )
-                ) {
+                // Re-verify execution lease, capability state, permissions, and active provider/model.
+                when (val postConsentVerify = capabilityRegistry.verifyExecutionLease(lease)) {
                     is CapabilityVerifyOutcome.Rejected -> {
                         throw WorkflowAbortException(
                             state = WorkflowRunState.FAILED,
